@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rule34 Gallery
 // @namespace    rule34-gallery
-// @version      0.3.0
+// @version      0.4.0
 // @description  4chan-X style gallery mode for rule34.xxx search results: fit-to-screen viewer, thumbnail strip, zoom/pan, video seeking, one-key original download, ambidextrous hotkeys.
 // @license      MIT
 // @homepageURL  https://github.com/McBaws/rule34-gallery
@@ -56,12 +56,6 @@
     return el;
   }
 
-  const fmtTime = (s) => {
-    s = Math.max(0, Math.floor(s || 0));
-    const m = Math.floor(s / 60), r = s % 60;
-    return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${m}:${String(r).padStart(2, '0')}`;
-  };
-
   /* ------------------------------------------------------------------ *
    * Settings
    * ------------------------------------------------------------------ */
@@ -69,13 +63,15 @@
     ['toggle', 'Open / close gallery'],
     ['next', 'Next post'],
     ['prev', 'Previous post'],
+    ['panDown', 'Scroll down a tall or zoomed file'],
+    ['panUp', 'Scroll up a tall or zoomed file'],
     ['nextVid', 'Next video / GIF'],
     ['prevVid', 'Previous video / GIF'],
     ['seekFwd', 'Seek video forward'],
     ['seekBack', 'Seek video back'],
     ['play', 'Play / pause video'],
     ['mute', 'Mute / unmute video'],
-    ['fit', 'Toggle fit (whole ↔ fill) · reset zoom if zoomed'],
+    ['fit', 'Cycle fit (whole → fill → 100%) · reset zoom if zoomed'],
     ['zoomIn', 'Zoom in'],
     ['zoomOut', 'Zoom out'],
     ['download', 'Download original file'],
@@ -89,14 +85,16 @@
   // Each action: [left-hand key (near WASD), right-hand key (near arrows)]
   const DEFAULT_KEYS = {
     toggle: ['g', 'Enter'],
-    next: ['s', 'ArrowDown'],
-    prev: ['w', 'ArrowUp'],
+    next: ['d', 'ArrowRight'],
+    prev: ['a', 'ArrowLeft'],
+    panDown: ['s', 'ArrowDown'],
+    panUp: ['w', 'ArrowUp'],
     nextVid: ['Shift+s', 'Shift+ArrowDown'],
     prevVid: ['Shift+w', 'Shift+ArrowUp'],
-    seekFwd: ['d', 'ArrowRight'],
-    seekBack: ['a', 'ArrowLeft'],
+    seekFwd: ['Shift+d', 'Shift+ArrowRight'],
+    seekBack: ['Shift+a', 'Shift+ArrowLeft'],
     play: [' ', "'"],
-    mute: ['x', ','],
+    mute: ['x', 'm'],
     fit: ['f', '.'],
     zoomIn: ['e', '='],
     zoomOut: ['q', '-'],
@@ -107,9 +105,12 @@
     thumbs: ['t', ']'],
     help: ['h', '?'],
   };
-  // v0.1 bound next/prev video to A/D and ←/→; those keys now seek.
-  const KEYS_VERSION = 2;
-  const V1_KEYS = { nextVid: ['d', 'ArrowRight'], prevVid: ['a', 'ArrowLeft'] };
+  // Earlier default bindings. A stored binding still equal to an old default moves to the current default.
+  const KEYS_VERSION = 3;
+  const OLD_DEFAULT_KEYS = [
+    { nextVid: ['d', 'ArrowRight'], prevVid: ['a', 'ArrowLeft'] }, // v0.1
+    { next: ['s', 'ArrowDown'], prev: ['w', 'ArrowUp'], seekFwd: ['d', 'ArrowRight'], seekBack: ['a', 'ArrowLeft'], mute: ['x', ','] }, // v0.2–0.4
+  ];
 
   const DEFAULTS = {
     keys: DEFAULT_KEYS,
@@ -156,7 +157,7 @@
     const keys = {};
     for (const [a] of ACTIONS) {
       let k = Array.isArray(stored[a]) ? [stored[a][0] || '', stored[a][1] || ''] : null;
-      if (migrate && k && V1_KEYS[a] && k.join('\n') === V1_KEYS[a].join('\n')) k = null;
+      if (migrate && k && OLD_DEFAULT_KEYS.some((o) => o[a] && o[a].join('\n') === k.join('\n'))) k = null;
       keys[a] = k || DEFAULT_KEYS[a].slice();
     }
     const out = { ...DEFAULTS, ...s, keys, keysVersion: KEYS_VERSION };
@@ -363,7 +364,7 @@
 
     const fname = new URL(fileUrl).pathname.split('/').pop() || 'file';
     const dot = fname.lastIndexOf('.');
-    const ext = (dot > 0 ? fname.slice(dot + 1) : 'jpg').toLowerCase();
+    const ext = (dot > 0 ? fname.slice(dot + 1) : '').toLowerCase(); // '' = unknown; label falls back to IMAGE/VIDEO
     const md5 = dot > 0 ? fname.slice(0, dot) : fname;
     const type = /^(mp4|webm|m4v|mov|mkv|ogv)$/.test(ext) ? 'video' : ext === 'gif' ? 'gif' : 'image';
     return {
@@ -563,31 +564,52 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
 #r34g.r34g-idle .r34g-stage { cursor: none; }
 
 /* Top bar: hidden until the mouse goes near the top. The counter also flashes briefly on navigation. */
-#r34g .r34g-bar { position: absolute; top: 0; left: 0; right: 0; z-index: 3; display: flex; gap: 6px; align-items: center; padding: 6px 8px; pointer-events: none; }
+/* Two rows: row 1 = counter, post info, then buttons on the right. Buttons that don't fit move (leftmost first)
+   to row 2, which spans the full width under the counter. See fitBar(). */
+#r34g .r34g-bar { position: absolute; top: 0; left: 0; right: 0; z-index: 3; display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; pointer-events: none; }
 #r34g .r34g-bar::before { content: ''; position: absolute; inset: 0; background: rgba(12,12,12,.88); border-bottom: 1px solid rgba(255,255,255,.08);
   -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); opacity: 0; transition: opacity .15s; z-index: -1; }
-#r34g .r34g-bar > * { opacity: 0; transition: opacity .15s; }
-#r34g.r34g-barshow .r34g-bar::before, #r34g.r34g-barshow .r34g-bar > * { opacity: 1; pointer-events: auto; }
-#r34g.r34g-countshow .r34g-bar > .r34g-count { opacity: 1; }
-#r34g .r34g-count { font-weight: 600; color: #fff; padding: 1px 8px; margin-left: -8px; border-radius: 0 4px 4px 0; }
+#r34g .r34g-row { display: flex; gap: 6px; align-items: center; min-width: 0; }
+#r34g .r34g-row2 { flex-wrap: wrap; }
+#r34g .r34g-top { display: flex; gap: 6px; flex: none; }
+#r34g .r34g-spacer { flex: 1 1 0; min-width: 0; }
+#r34g .r34g-row > * { opacity: 0; transition: opacity .15s; }
+#r34g.r34g-barshow .r34g-bar::before, #r34g.r34g-barshow .r34g-row > * { opacity: 1; pointer-events: auto; }
+#r34g.r34g-barshow .r34g-row > .r34g-spacer { pointer-events: none; }
+#r34g.r34g-countshow .r34g-row > .r34g-count { opacity: 1; }
+#r34g .r34g-count, #r34g .r34g-post, #r34g .r34g-meta, #r34g .r34g-dlmark { line-height: 28px; white-space: nowrap; }
+#r34g .r34g-count { flex: none; font-weight: 600; color: #fff; padding: 0 8px; margin-left: -8px; border-radius: 0 4px 4px 0; }
 /* Counter on its own (no bar behind it) gets its own dark backing so it reads on bright images. */
 #r34g.r34g-countshow:not(.r34g-barshow) .r34g-count { background: rgba(12,12,12,.8); }
-#r34g .r34g-meta { color: #d0d0d0; font-size: 12px; white-space: nowrap; }
-#r34g .r34g-spacer { flex: 1; }
-#r34g.r34g-barshow .r34g-bar > .r34g-spacer { pointer-events: none; }
+#r34g .r34g-post { flex: none; }
+#r34g .r34g-dlmark { flex: none; color: #7dd87d; font-size: 12px; }
+#r34g .r34g-meta { flex: 0 100 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: #d0d0d0; font-size: 12px; }
+/* Fixed slot for the zoom %, so zooming doesn't change the bar's layout. */
+#r34g .r34g-zoom { display: inline-block; min-width: 7.5ch; font-variant-numeric: tabular-nums; }
+#r34g .r34g-zoom:empty { display: none; }
 #r34g .r34g-bar a { color: #8ab4f8; text-decoration: none; }
 #r34g .r34g-btn, #r34g-panel .r34g-btn { background: #262626; color: #eee; border: 1px solid #4a4a4a; border-radius: 4px;
   padding: 2px 8px; cursor: pointer; font: inherit; line-height: 1.5; }
+#r34g .r34g-bar .r34g-btn { flex: none; display: inline-flex; align-items: center; gap: 5px; height: 28px; white-space: nowrap; }
+#r34g .r34g-btn .ic { display: inline-flex; }
+#r34g .r34g-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 #r34g .r34g-btn:hover, #r34g-panel .r34g-btn:hover { background: #3a3a3a; }
 #r34g .r34g-btn.on { background: #1d4a6e; border-color: #4af; }
+/* Compact states, chosen by fitBar(): icon-only buttons (fit keeps its short mode label), then no file info. */
+#r34g .r34g-bar.r34g-nolabels .r34g-btn .lb { display: none; }
+#r34g .r34g-bar.r34g-nolabels .r34g-btn[data-act="fit"] .lb { display: inline; }
+#r34g .r34g-bar.r34g-nolabels .r34g-btn[data-act="fit"] .ic { display: none; }
+#r34g .r34g-bar.r34g-nometa .r34g-meta { display: none; }
 
-#r34g .r34g-tags { position: absolute; top: 40px; right: 8px; z-index: 4; width: 340px; max-width: calc(100% - 16px); max-height: calc(100% - 56px); overflow-y: auto;
-  background: rgba(18,18,18,.96); border: 1px solid #333; border-radius: 6px; padding: 8px 10px; font-size: 12px; scrollbar-width: thin; }
+#r34g .r34g-tags { position: absolute; top: 44px; right: 8px; z-index: 4; width: max-content; min-width: 160px; max-width: min(340px, calc(100% - 16px));
+  max-height: calc(100% - 60px); overflow-y: auto; background: rgba(18,18,18,.96); border: 1px solid #333; border-radius: 6px; padding: 8px 10px;
+  font-size: 12px; scrollbar-width: thin; }
+#r34g.r34g-slide .r34g-media { transition: transform .18s ease; }
 #r34g .r34g-tags h4 { margin: 8px 0 3px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: #777; }
 #r34g .r34g-tags h4:first-child { margin-top: 0; }
 #r34g .r34g-tags ul { list-style: none; margin: 0; padding: 0; }
 #r34g .r34g-tags li { display: flex; justify-content: space-between; gap: 8px; padding: 1px 0; }
-#r34g .r34g-tags a { color: #8ab4f8; text-decoration: none; overflow-wrap: anywhere; }
+#r34g .r34g-tags a { min-width: 0; color: #8ab4f8; text-decoration: none; overflow-wrap: anywhere; }
 #r34g .r34g-tags a:hover { text-decoration: underline; }
 #r34g .r34g-tags .n { color: #666; }
 #r34g .r34g-tags .tt-copyright a { color: #d58cff; }
@@ -607,9 +629,6 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
 #r34g .r34g-spin { position: absolute; right: 14px; bottom: 14px; width: 22px; height: 22px; border: 3px solid rgba(255,255,255,.2); border-top-color: #4af;
   border-radius: 50%; animation: r34g-spin .8s linear infinite; z-index: 2; }
 @keyframes r34g-spin { to { transform: rotate(360deg); } }
-#r34g .r34g-osd { position: absolute; left: 50%; bottom: 72px; transform: translateX(-50%); z-index: 3; background: rgba(0,0,0,.7); padding: 4px 12px;
-  border-radius: 4px; font-variant-numeric: tabular-nums; pointer-events: none; opacity: 0; transition: opacity .2s; }
-#r34g .r34g-osd.on { opacity: 1; transition: none; }
 #r34g .r34g-msg { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); background: rgba(30,30,30,.95); padding: 14px 18px;
   border-radius: 6px; text-align: center; z-index: 3; max-width: 80%; }
 #r34g .r34g-msg a { color: #8ab4f8; margin: 0 6px; }
@@ -638,37 +657,67 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
 #r34g-fab:hover { opacity: 1; }
 `;
 
-  let overlay, stage, bar, thumbsEl, barEls = {}, spinEl, msgEl, tagsEl, osdEl, panel, panelInner, toastsEl;
+  let overlay, stage, bar, thumbsEl, barEls = {}, spinEl, msgEl, tagsEl, panel, panelInner, toastsEl;
 
   function injectStyle() {
     if ($('#r34g-style')) return;
     document.head.append(h('style', { id: 'r34g-style', text: CSS }));
   }
 
+  const FIT_LABELS = { contain: 'Whole', fill: 'Fill', actual: '100%' };
+  const KNOWN_EXT = /^(jpe?g|png|gif|webp|avif|bmp|mp4|webm|m4v|mov|mkv|ogv)$/;
+
+  // 24×24 stroke icons (static markup)
+  const ICONS = {
+    tags: '<path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/>',
+    fit: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+    copyLink: '<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>',
+    download: '<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>',
+    thumbs: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
+    settings: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
+    help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.7v.5M12 17h.01"/>',
+    close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  };
+
   function build() {
     if (overlay) return;
     injectStyle();
-    const btn = (act, text, title) => h('button', { class: 'r34g-btn', type: 'button', 'data-act': act, title, text });
+    const btn = (act, label, title) => {
+      const ic = h('span', { class: 'ic' });
+      ic.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[act]}</svg>`;
+      return h('button', { class: 'r34g-btn', type: 'button', 'data-act': act, title, 'aria-label': title },
+        ic, label ? h('span', { class: 'lb', text: label }) : null);
+    };
     barEls.count = h('span', { class: 'r34g-count' });
-    barEls.post = h('a', { target: '_blank', rel: 'noopener', text: 'post', title: 'Open post page' });
+    barEls.post = h('a', { class: 'r34g-post', target: '_blank', rel: 'noopener', text: 'post', title: 'Open post page' });
     barEls.meta = h('span', { class: 'r34g-meta' });
-    barEls.fit = btn('fit', '', 'Toggle fit / reset zoom');
+    barEls.fit = btn('fit', 'Whole', 'Cycle fit (whole → fill → 100%) / reset zoom');
+    barEls.fitLabel = $('.lb', barEls.fit);
     barEls.tags = btn('tags', 'Tags ▾', 'Show tags');
-    bar = h('div', { class: 'r34g-bar' },
-      barEls.count, barEls.post, barEls.meta, h('span', { class: 'r34g-spacer' }),
+    barEls.dl = h('span', { class: 'r34g-dlmark', title: 'Downloaded', hidden: true, text: '✓' });
+    barEls.metaInfo = h('span');
+    barEls.metaZoom = h('span', { class: 'r34g-zoom' });
+    barEls.meta.append(barEls.metaInfo, barEls.metaZoom);
+    barEls.btns = [
       barEls.tags,
       barEls.fit,
-      btn('copyLink', '🔗 Copy link', 'Copy original file link'),
-      btn('download', '⬇ Download', 'Download original'),
-      btn('thumbs', '☰', 'Toggle thumbnails'),
-      btn('settings', '⚙', 'Settings'),
-      btn('help', '?', 'Keyboard help'),
-      btn('close', '✕', 'Close (Esc)'));
+      btn('copyLink', 'Copy link', 'Copy original file link'),
+      btn('download', 'Download', 'Download original'),
+      btn('thumbs', '', 'Toggle thumbnails'),
+      btn('settings', '', 'Settings'),
+      btn('help', '', 'Keyboard help'),
+      btn('close', '', 'Close (Esc)'),
+    ];
+    barEls.top = h('div', { class: 'r34g-top' }, ...barEls.btns);
+    barEls.row1 = h('div', { class: 'r34g-row r34g-row1' },
+      barEls.count, barEls.post, barEls.dl, barEls.meta, h('span', { class: 'r34g-spacer' }), barEls.top);
+    barEls.row2 = h('div', { class: 'r34g-row r34g-row2', hidden: true });
+    bar = h('div', { class: 'r34g-bar' }, barEls.row1, barEls.row2);
     bar.addEventListener('click', (e) => {
       const act = e.target.closest('[data-act]')?.dataset.act;
       if (!act) return;
       e.preventDefault();
-      e.target.blur();
+      e.target.closest('button')?.blur();
       if (act === 'close') closeGallery();
       else if (act === 'settings') openPanel('settings');
       else if (act === 'help') openPanel('help');
@@ -679,8 +728,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     spinEl = h('div', { class: 'r34g-spin', hidden: true });
     msgEl = h('div', { class: 'r34g-msg', hidden: true });
     tagsEl = h('div', { class: 'r34g-tags', hidden: true });
-    osdEl = h('div', { class: 'r34g-osd' });
-    const main = h('div', { class: 'r34g-main' }, stage, bar, tagsEl, spinEl, msgEl, osdEl);
+    const main = h('div', { class: 'r34g-main' }, stage, bar, tagsEl, spinEl, msgEl);
     thumbsEl = h('div', { class: 'r34g-thumbs' });
     overlay = h('div', { id: 'r34g', tabindex: '-1', hidden: true }, main, thumbsEl);
     if (!S.showThumbs) overlay.classList.add('r34g-nothumbs');
@@ -704,6 +752,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     stage.addEventListener('pointercancel', onPointerEnd);
     stage.addEventListener('dblclick', onDblClick);
     new ResizeObserver(() => layout(false)).observe(stage);
+    new ResizeObserver(() => fitBar()).observe(bar);
   }
 
   function makeThumbEl(item) {
@@ -749,7 +798,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
   }
 
   /* --- bar / counter / cursor visibility --- */
-  let idleTimer = 0, barTimer = 0, countTimer = 0, osdTimer = 0, barFlashUntil = 0;
+  let idleTimer = 0, barTimer = 0, countTimer = 0, slideTimer = 0, barFlashUntil = 0;
   const BAR_ZONE = 64; // px from the top of the screen that reveal the bar
 
   function onMouseMove(e) {
@@ -781,11 +830,36 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     clearTimeout(countTimer);
     countTimer = setTimeout(() => overlay.classList.remove('r34g-countshow'), S.counterMs);
   }
-  function osd(text) {
-    osdEl.textContent = text;
-    osdEl.classList.add('on');
-    clearTimeout(osdTimer);
-    osdTimer = setTimeout(() => osdEl.classList.remove('on'), 700);
+  // Animate the next media move (tag list opening, keyboard panning) instead of jumping.
+  function slide() {
+    overlay.classList.add('r34g-slide');
+    clearTimeout(slideTimer);
+    slideTimer = setTimeout(() => overlay.classList.remove('r34g-slide'), 220);
+  }
+
+  // Pick the fullest toolbar layout that fits on one row, in order of preference:
+  //   labelled buttons + file info → icon buttons + file info → icon buttons only →
+  //   icon buttons with the leftmost (Tags first) moved to a full-width second row.
+  // File info counts as fitting only when it isn't cut off.
+  let barSig = '';
+  function fitBar() {
+    if (!bar || overlay.hidden) return;
+    const { row1, row2, top, btns, meta } = barEls;
+    for (const b of btns) top.append(b);
+    row2.hidden = true;
+    const fits = () => row1.scrollWidth <= row1.clientWidth + 1 && meta.scrollWidth <= meta.clientWidth + 1;
+    let ok = false;
+    for (const [noLabels, noMeta] of [[false, false], [true, false], [true, true]]) {
+      bar.classList.toggle('r34g-nolabels', noLabels);
+      bar.classList.toggle('r34g-nometa', noMeta);
+      if (fits()) { ok = true; break; }
+    }
+    for (let moved = 0; !ok && moved < btns.length - 1; ) {
+      row2.hidden = false;
+      row2.append(btns[moved++]);
+      ok = fits();
+    }
+    if (!tagsEl.hidden) tagsEl.style.top = bar.offsetHeight + 4 + 'px';
   }
 
   const setSpinner = (on) => { if (spinEl) spinEl.hidden = !on; };
@@ -798,16 +872,19 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     barEls.post.href = item.postUrl;
     barEls.post.textContent = '#' + item.id;
     const parts = [];
-    if (item.info) parts.push(item.info.type === 'image' ? item.info.ext.toUpperCase() : item.info.type.toUpperCase());
-    if (view && view.item === item && view.ready) {
-      parts.push(`${view.natW}×${view.natH}`);
-      if (view.dw) parts.push(Math.round((view.dw / view.natW) * 100) + '%');
-    }
-    if (downloaded.has(item.id)) parts.push('✓ downloaded');
-    barEls.meta.textContent = parts.join(' · ');
-    barEls.fit.textContent = view && view.zoom !== 1 ? 'Reset zoom' : S.fitMode === 'fill' ? 'Fit: fill' : 'Fit: whole';
+    if (item.info) parts.push(KNOWN_EXT.test(item.info.ext) ? item.info.ext.toUpperCase() : item.info.type === 'video' ? 'VIDEO' : 'IMAGE');
+    const ready = view && view.item === item && view.ready;
+    if (ready) parts.push(`${view.natW}×${view.natH}`);
+    barEls.dl.hidden = !downloaded.has(item.id);
+    barEls.metaInfo.textContent = parts.join(' · ');
+    barEls.metaZoom.textContent = ready && view.dw ? ' · ' + Math.round((view.dw / view.natW) * 100) + '%' : '';
+    barEls.fitLabel.textContent = view && view.zoom !== 1 ? 'Reset' : FIT_LABELS[S.fitMode] || FIT_LABELS.contain;
     barEls.tags.classList.toggle('on', !tagsEl.hidden);
     if (!tagsEl.hidden) renderTags();
+    // Re-wrap the buttons only when something with a fixed width changed (this runs on every pan/zoom).
+    const sig = [barEls.count.textContent, barEls.post.textContent, barEls.dl.hidden, barEls.fitLabel.textContent,
+      barEls.metaInfo.textContent, !!barEls.metaZoom.textContent].join('|');
+    if (sig !== barSig) { barSig = sig; fitBar(); }
   }
 
   function renderTags() {
@@ -832,13 +909,21 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
         h('ul', {}, ...item.tags.map((t) => link(t))));
     }
     tagsEl.scrollTop = 0;
+    requestAnimationFrame(() => layout(false)); // popup width changed: re-check room for the image beside it
   }
 
   function toggleTags(force) {
     const open = force ?? tagsEl.hidden;
     tagsEl.hidden = !open;
-    if (open) { showBar(); resolve(G.items[G.idx], true).catch(() => {}); } else scheduleHideBar();
+    if (open) {
+      tagsEl.style.top = bar.offsetHeight + 4 + 'px'; // the bar can be one or two rows tall
+      showBar();
+      resolve(G.items[G.idx], true).catch(() => {});
+    } else scheduleHideBar();
     updateBar();
+    // Slide the image aside (or back) instead of jumping.
+    slide();
+    layout(false);
   }
 
   function highlightThumb(scroll = true) {
@@ -911,7 +996,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
       v.el = el; v.ready = true; v.natW = w; v.natH = hgt;
       el.style.visibility = '';
       if (old && old !== el) old.remove();
-      layout(!hadSize);
+      layout(!hadSize || S.fitMode === 'actual');
       setSpinner(false);
       updateBar();
     };
@@ -966,6 +1051,8 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
 
   function baseScale(v, W, H) {
     const sx = W / v.natW, sy = H / v.natH;
+    // 100% mode: the placeholder thumbnail's real size is unknown, so show it fitted until the file loads.
+    if (S.fitMode === 'actual') return v.ready ? 1 : Math.min(sx, sy);
     let s = S.fitMode === 'fill' ? Math.max(sx, sy) : Math.min(sx, sy);
     if (!S.upscale && v.ready) s = Math.min(s, 1);
     return s;
@@ -978,8 +1065,14 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     if (!W || !H) return;
     const s = baseScale(v, W, H) * v.zoom;
     const dw = v.natW * s, dh = v.natH * s;
-    if (init) { v.tx = dw > W ? 0 : (W - dw) / 2; v.ty = dh > H ? 0 : (H - dh) / 2; }
-    v.tx = dw <= W ? (W - dw) / 2 : clamp(v.tx, W - dw, 0);
+    // With the tag list open, centre the image in the space left of it if it fits there.
+    let regionW = W;
+    if (tagsEl && !tagsEl.hidden && dw <= W) {
+      const free = W - tagsEl.offsetWidth - 16;
+      if (dw <= free) regionW = free;
+    }
+    if (init) { v.tx = dw > W ? (S.fitMode === 'actual' ? (W - dw) / 2 : 0) : (W - dw) / 2; v.ty = dh > H ? 0 : (H - dh) / 2; }
+    v.tx = dw <= W ? (regionW - dw) / 2 : clamp(v.tx, W - dw, 0);
     v.ty = dh <= H ? (H - dh) / 2 : clamp(v.ty, H - dh, 0);
     v.dw = dw; v.dh = dh;
     const st = v.el.style;
@@ -1155,7 +1248,6 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     for (let pages = 0; ; pages++) {
       for (; i >= 0 && i < G.items.length; i += dir) if (isAnim(G.items[i])) return show(i);
       if (dir < 0 || G.exhausted || pages >= 10) return toast('No more videos');
-      if (pages === 0) toast('Looking for more videos…');
       if (!(await loadMore())) return toast('No more videos');
     }
   }
@@ -1165,15 +1257,25 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     if (!v || !isFinite(v.duration)) return;
     const step = Math.max(1, +S.seekStep || 5);
     v.currentTime = clamp(v.currentTime + dir * step, 0, Math.max(0, v.duration - 0.05));
-    osd(`${dir > 0 ? '+' : '−'}${step}s   ${fmtTime(v.currentTime)} / ${fmtTime(v.duration)}`);
+  }
+
+  // Up/down keys: scroll only when the file is taller than the screen; otherwise do nothing.
+  function panKey(dir) {
+    const v = view;
+    if (!v || !v.dh) return;
+    const { H } = metrics();
+    if (v.dh <= H + 1) return;
+    slide();
+    pan(0, -dir * H * 0.25);
   }
 
   function fileName(item, info) {
     const tags = item.tags.slice(0, 6).join('_').replace(/\//g, '_');
-    const vals = { id: item.id, md5: info.md5, ext: info.ext, tags };
+    const ext = info.ext || (info.type === 'video' ? 'mp4' : 'jpg');
+    const vals = { id: item.id, md5: info.md5, ext, tags };
     let n = (S.filename || DEFAULTS.filename).replace(/\{(\w+)\}/g, (m, k) => (k in vals ? vals[k] : m));
     n = n.replace(/[\\:*?"<>|\x00-\x1f]/g, '_').replace(/^\/+/, '');
-    if (n.length > 180) n = n.slice(0, 170) + '.' + info.ext;
+    if (n.length > 180) n = n.slice(0, 170) + '.' + ext;
     return n;
   }
 
@@ -1243,10 +1345,10 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     if (!view) return;
     if (view.zoom !== 1) resetZoom();
     else {
-      S.fitMode = S.fitMode === 'fill' ? 'contain' : 'fill';
+      const order = ['contain', 'fill', 'actual'];
+      S.fitMode = order[(order.indexOf(S.fitMode) + 1) % order.length];
       saveSettings();
       layout(true);
-      toast(S.fitMode === 'fill' ? 'Fit: fill (scroll along the long side)' : 'Fit: whole file on screen');
     }
     updateBar();
   }
@@ -1263,10 +1365,11 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     next: () => {
       if (G.idx < G.items.length - 1) return show(G.idx + 1);
       if (G.exhausted) return toast('End of results');
-      toast('Loading more…');
       loadMore().then((n) => { if (n && G.open) show(G.idx + 1); });
     },
     prev: () => { if (G.idx > 0) show(G.idx - 1); },
+    panDown: () => panKey(1),
+    panUp: () => panKey(-1),
     nextVid: () => jumpVid(1),
     prevVid: () => jumpVid(-1),
     seekFwd: () => seek(1),
@@ -1274,7 +1377,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     play: () => { const v = curVideo(); if (v) { if (v.paused) v.play().catch(() => {}); else v.pause(); } },
     mute: () => {
       const v = curVideo();
-      if (v) { v.muted = !v.muted; osd(v.muted ? 'Muted' : 'Sound on'); return; }
+      if (v) { v.muted = !v.muted; return; }
       const a = getAudio();
       a.muted = !a.muted;
       setAudio(a);
@@ -1445,7 +1548,8 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     const relayout = () => { if (G.open) layout(true); };
     const reshow = () => { if (G.open) show(G.idx); };
 
-    const fitSel = h('select', {}, h('option', { value: 'contain', text: 'Whole file on screen' }), h('option', { value: 'fill', text: 'Fill (scroll long side)' }));
+    const fitSel = h('select', {}, h('option', { value: 'contain', text: 'Whole file on screen' }), h('option', { value: 'fill', text: 'Fill (scroll long side)' }),
+      h('option', { value: 'actual', text: 'Actual size (100%)' }));
     fitSel.value = S.fitMode;
     fitSel.addEventListener('change', () => { S.fitMode = fitSel.value; saveSettings(); relayout(); });
 

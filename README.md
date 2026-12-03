@@ -4,7 +4,7 @@ A userscript that adds a gallery mode to rule34.xxx search results, inspired by 
 
 Search for something, press <kbd>G</kbd>, and every result will open in a full-screen viewer.
 
-
+![Gallery mode](example.jpg)
 
 ## Features
 
@@ -38,11 +38,12 @@ Yes the keys are #ambidextrous bro
 | Action | Left Hand (WASD) | Right Hand (Arrows) |
 |---|---|---|
 | Open / close gallery | <kbd>G</kbd> | <kbd>Enter</kbd> |
-| Next / previous post | <kbd>S</kbd> / <kbd>W</kbd> | <kbd>↓</kbd> / <kbd>↑</kbd> |
+| Next / previous post | <kbd>D</kbd> / <kbd>A</kbd> | <kbd>→</kbd> / <kbd>←</kbd> |
+| Scroll down / up a tall or zoomed file | <kbd>S</kbd> / <kbd>W</kbd> | <kbd>↓</kbd> / <kbd>↑</kbd> |
 | Next / previous video | <kbd>Shift</kbd>+<kbd>S</kbd> / <kbd>Shift</kbd>+<kbd>W</kbd> | <kbd>Shift</kbd>+<kbd>↓</kbd> / <kbd>Shift</kbd>+<kbd>↑</kbd> |
-| Seek forward / back | <kbd>D</kbd> / <kbd>A</kbd> | <kbd>→</kbd> / <kbd>←</kbd> |
+| Seek forward / back | <kbd>Shift</kbd>+<kbd>D</kbd> / <kbd>Shift</kbd>+<kbd>A</kbd> | <kbd>Shift</kbd>+<kbd>→</kbd> / <kbd>Shift</kbd>+<kbd>←</kbd> |
 | Play / pause | <kbd>Space</kbd> | <kbd>'</kbd> |
-| Mute | <kbd>X</kbd> | <kbd>,</kbd> |
+| Mute | <kbd>X</kbd> | <kbd>M</kbd> |
 | Toggle fit / reset zoom | <kbd>F</kbd> | <kbd>.</kbd> |
 | Zoom in / out | <kbd>E</kbd> / <kbd>Q</kbd> | <kbd>=</kbd> / <kbd>-</kbd> |
 | Download original | <kbd>R</kbd> | <kbd>/</kbd> |
