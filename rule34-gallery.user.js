@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rule34 Gallery
 // @namespace    rule34-gallery
-// @version      0.5.1
+// @version      0.5.2
 // @description  A userscript that adds a gallery mode to rule34.xxx search results, inspired by the gallery in 4chan X.
 // @author       McBaws
 // @license      MIT; https://github.com/McBaws/rule34-gallery/blob/main/LICENSE
@@ -141,6 +141,7 @@
     counterMs: 900,
     toastMs: 1500,
     openBarMs: 1500,
+    flickDelayMs: 200,
     filename: 'rule34_{id}.{ext}',
   };
 
@@ -1072,10 +1073,11 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     }
 
     pruneQueue(i);
-    // When flicking through quickly, wait until you've paused on a post before fetching it, so skipped
-    // posts don't each cost a request (too many requests is what triggers the site's captcha).
+    // When flicking through quickly, show only the thumbnail until you've paused on a post (S.flickDelayMs),
+    // so skipped posts don't each cost a request (too many requests is what triggers the site's captcha).
     const now = performance.now();
-    const flicking = now - lastShowAt < 250;
+    const delay = S.flickDelayMs;
+    const flicking = delay > 0 && now - lastShowAt < Math.max(250, delay);
     lastShowAt = now;
     const load = () => {
       if (view !== v) return;
@@ -1084,7 +1086,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
         .catch((err) => { if (view === v && !(err instanceof CaptchaError)) showError(item, err); });
       prefetchAround(i);
     };
-    if (flicking && !item.info) setTimeout(load, 200); else load();
+    if (flicking) setTimeout(load, delay); else load();
     if (i >= G.items.length - 8) loadMore();
   }
   let lastShowAt = 0;
@@ -1761,6 +1763,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
       num('barHideMs', 'Hide toolbar after the mouse leaves the top edge', 0, 10000, 100),
       num('counterMs', 'Show post counter after moving between posts', 0, 10000, 100),
       num('toastMs', 'Show notices ("Saved", "Copied") for', 300, 15000, 100),
+      num('flickDelayMs', 'Load delay when quickly changing images', 0, 5000, 50),
       h('h3', { text: 'Download' }),
       row('Filename', fname),
       h('div', { class: 'r34g-note', text: 'Tokens: {id} {md5} {ext} {tags}. A "/" makes a subfolder inside your downloads folder (Tampermonkey only).' }),
@@ -1880,8 +1883,6 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
   // Back from a captcha (see onCaptcha). The record is only acted on for 10 minutes.
   (() => {
     const r = store.get(RESUME_KEY, null);
-    const version = typeof GM_info !== 'undefined' ? GM_info.script?.version : '?'; // eslint-disable-line no-undef
-    console.log(`[Rule34 Gallery] v${version} running on ${location.href}. Captcha return record:`, r);
     if (!r || !r.page) return;
     const log = (why) => console.log('[Rule34 Gallery] captcha return:', why, { record: r, here: location.href });
     if (!(Date.now() - r.t < 10 * 60 * 1000)) { store.set(RESUME_KEY, null); log('record expired'); return; }

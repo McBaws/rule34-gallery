@@ -94,6 +94,7 @@ Manual checks to run after changing the script.
 - [x] Reset keys works.
 - [x] Change a setting in one tab, then another setting in a second tab: neither undoes the other.
 - [x] The timing settings (toolbar, counter, notices, opening toolbar) take effect.
+- [x] The "Load delay when moving quickly" setting changes how long a held → shows only thumbnails before the post you stop on loads. At 0, every post loads straight away.
 - [x] The "show resized sample" option loads the smaller image while downloads stay the original.
 - [x] Turning off fullscreen works.
 
