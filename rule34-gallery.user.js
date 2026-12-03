@@ -3,6 +3,11 @@
 // @namespace    rule34-gallery
 // @version      0.2.0
 // @description  4chan-X style gallery mode for rule34.xxx search results: fit-to-screen viewer, thumbnail strip, zoom/pan, video seeking, one-key original download, ambidextrous hotkeys.
+// @license      MIT
+// @homepageURL  https://github.com/McBaws/rule34-gallery
+// @supportURL   https://github.com/McBaws/rule34-gallery/issues
+// @updateURL    https://raw.githubusercontent.com/McBaws/rule34-gallery/main/rule34-gallery.user.js
+// @downloadURL  https://raw.githubusercontent.com/McBaws/rule34-gallery/main/rule34-gallery.user.js
 // @match        https://rule34.xxx/*
 // @match        https://www.rule34.xxx/*
 // @grant        GM_download
