@@ -1,14 +1,15 @@
 // ==UserScript==
 // @name         Rule34 Gallery
 // @namespace    rule34-gallery
-// @version      0.1.0
-// @description  4chan-X style gallery mode for rule34.xxx search results: fit-to-screen viewer, thumbnail strip, zoom/pan, video navigation, one-key original download, ambidextrous hotkeys.
+// @version      0.2.0
+// @description  4chan-X style gallery mode for rule34.xxx search results: fit-to-screen viewer, thumbnail strip, zoom/pan, video seeking, one-key original download, ambidextrous hotkeys.
 // @match        https://rule34.xxx/*
 // @match        https://www.rule34.xxx/*
 // @grant        GM_download
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_setClipboard
 // @grant        GM_registerMenuCommand
 // @connect      rule34.xxx
 // @run-at       document-idle
@@ -25,12 +26,13 @@
   const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  /* global GM_download, GM_xmlhttpRequest, GM_getValue, GM_setValue, GM_registerMenuCommand */
+  /* global GM_download, GM_xmlhttpRequest, GM_getValue, GM_setValue, GM_setClipboard, GM_registerMenuCommand */
   const GM = {
     download: typeof GM_download === 'function' ? GM_download : null,
     xhr: typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest : null,
     get: typeof GM_getValue === 'function' ? GM_getValue : null,
     set: typeof GM_setValue === 'function' ? GM_setValue : null,
+    clip: typeof GM_setClipboard === 'function' ? GM_setClipboard : null,
     menu: typeof GM_registerMenuCommand === 'function' ? GM_registerMenuCommand : null,
   };
 
@@ -47,6 +49,12 @@
     return el;
   }
 
+  const fmtTime = (s) => {
+    s = Math.max(0, Math.floor(s || 0));
+    const m = Math.floor(s / 60), r = s % 60;
+    return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${m}:${String(r).padStart(2, '0')}`;
+  };
+
   /* ------------------------------------------------------------------ *
    * Settings
    * ------------------------------------------------------------------ */
@@ -56,13 +64,17 @@
     ['prev', 'Previous post'],
     ['nextVid', 'Next video / GIF'],
     ['prevVid', 'Previous video / GIF'],
+    ['seekFwd', 'Seek video forward'],
+    ['seekBack', 'Seek video back'],
+    ['play', 'Play / pause video'],
+    ['mute', 'Mute / unmute video'],
     ['fit', 'Toggle fit (whole ↔ fill) · reset zoom if zoomed'],
     ['zoomIn', 'Zoom in'],
     ['zoomOut', 'Zoom out'],
     ['download', 'Download original file'],
-    ['play', 'Play / pause video'],
-    ['mute', 'Mute / unmute video'],
+    ['copyLink', 'Copy original file link'],
     ['openPost', 'Open post page in new tab'],
+    ['tags', 'Show / hide tag list'],
     ['thumbs', 'Show / hide thumbnail strip'],
     ['help', 'Show keyboard help'],
   ];
@@ -72,22 +84,31 @@
     toggle: ['g', 'Enter'],
     next: ['s', 'ArrowDown'],
     prev: ['w', 'ArrowUp'],
-    nextVid: ['d', 'ArrowRight'],
-    prevVid: ['a', 'ArrowLeft'],
+    nextVid: ['Shift+s', 'Shift+ArrowDown'],
+    prevVid: ['Shift+w', 'Shift+ArrowUp'],
+    seekFwd: ['d', 'ArrowRight'],
+    seekBack: ['a', 'ArrowLeft'],
+    play: [' ', "'"],
+    mute: ['x', ','],
     fit: ['f', '.'],
     zoomIn: ['e', '='],
     zoomOut: ['q', '-'],
     download: ['r', '/'],
-    play: [' ', "'"],
-    mute: ['x', ','],
+    copyLink: ['', ''],
     openPost: ['c', ';'],
+    tags: ['', ''],
     thumbs: ['t', ']'],
     help: ['h', '?'],
   };
+  // v0.1 bound next/prev video to A/D and ←/→; those keys now seek.
+  const KEYS_VERSION = 2;
+  const V1_KEYS = { nextVid: ['d', 'ArrowRight'], prevVid: ['a', 'ArrowLeft'] };
 
   const DEFAULTS = {
     keys: DEFAULT_KEYS,
+    keysVersion: KEYS_VERSION,
     fitMode: 'contain', // 'contain' = whole file on screen, 'fill' = fill the other axis and scroll
+    fullscreen: true,
     upscale: true,
     useSample: false,
     wheelNav: true,
@@ -96,10 +117,14 @@
     loopVideo: true,
     muted: true,
     volume: 0.5,
+    seekStep: 5,
     showThumbs: true,
     blacklist: true,
     clickBackdropClose: true,
     prefetch: 2,
+    barHideMs: 600,
+    counterMs: 900,
+    toastMs: 1500,
     filename: 'rule34_{id}.{ext}',
   };
 
@@ -121,9 +146,17 @@
 
   function loadSettings() {
     const s = store.get('settings', {}) || {};
+    const stored = s.keys || {};
+    const migrate = s.keysVersion !== KEYS_VERSION;
     const keys = {};
-    for (const [a] of ACTIONS) keys[a] = Array.isArray(s.keys?.[a]) ? s.keys[a].slice(0, 2) : DEFAULT_KEYS[a].slice();
-    return { ...DEFAULTS, ...s, keys };
+    for (const [a] of ACTIONS) {
+      let k = Array.isArray(stored[a]) ? [stored[a][0] || '', stored[a][1] || ''] : null;
+      if (migrate && k && V1_KEYS[a] && k.join('\n') === V1_KEYS[a].join('\n')) k = null;
+      keys[a] = k || DEFAULT_KEYS[a].slice();
+    }
+    const out = { ...DEFAULTS, ...s, keys, keysVersion: KEYS_VERSION };
+    if (migrate) store.set('settings', out);
+    return out;
   }
   let S = loadSettings();
   const saveSettings = () => store.set('settings', S);
@@ -140,21 +173,33 @@
    * Keys
    * ------------------------------------------------------------------ */
   const normKey = (k) => (k && k.length === 1 ? k.toLowerCase() : k);
+  const normBinding = (b) => (b && b.startsWith('Shift+') ? 'Shift+' + normKey(b.slice(6)) : normKey(b));
+  // Shift only counts as a modifier for letters and named keys; for punctuation it already changes e.key (/ → ?).
+  function comboOf(e) {
+    const k = normKey(e.key);
+    return (e.shiftKey && (k.length > 1 || /^[a-z]$/.test(k)) ? 'Shift+' : '') + k;
+  }
   const KEY_NAMES = { ' ': 'Space', ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', Escape: 'Esc' };
-  const keyName = (k) => (!k ? '—' : KEY_NAMES[k] || (k.length === 1 ? k.toUpperCase() : k));
+  const keyName = (b) => {
+    if (!b) return '—';
+    if (b.startsWith('Shift+')) return 'Shift+' + keyName(b.slice(6));
+    return KEY_NAMES[b] || (b.length === 1 ? b.toUpperCase() : b);
+  };
 
   function actionFor(e) {
-    let k = normKey(e.key);
-    if (k === '+') k = '='; // Shift+= is still "zoom in"
-    if (k === '_') k = '-';
-    for (const [a] of ACTIONS) if (S.keys[a].some((x) => x && normKey(x) === k)) return a;
-    return null;
+    let combo = comboOf(e);
+    if (combo === '+') combo = '='; // Shift+= is still "zoom in"
+    if (combo === '_') combo = '-';
+    const find = (k) => ACTIONS.find(([a]) => S.keys[a].some((x) => x && normBinding(x) === k))?.[0] || null;
+    return find(combo) || (combo.startsWith('Shift+') ? find(combo.slice(6)) : null);
   }
 
   /* ------------------------------------------------------------------ *
    * Page parsing
    * ------------------------------------------------------------------ */
   const ANIM_TAGS = new Set(['video', 'animated', 'webm', 'mp4', 'sound', 'has_audio', 'gif', 'animated_gif']);
+  const TAG_ORDER = ['copyright', 'character', 'artist', 'general', 'metadata', 'meta'];
+  const TAG_LABELS = { copyright: 'Copyright', character: 'Character', artist: 'Artist', general: 'General', metadata: 'Meta', meta: 'Meta' };
 
   function getBlacklist() {
     if (!S.blacklist) return [];
@@ -204,7 +249,7 @@
 
   function findNextLink(doc, base) {
     const a = $('#paginator a[alt="next"], .pagination a[alt="next"], a[rel="next"]', doc) ||
-      $$('#paginator a, .pagination a', doc).find((x) => /^\s*(>|›|»|next)\s*$/i.test(x.textContent) && !/^\s*»\s*$/.test(x.textContent));
+      $$('#paginator a, .pagination a', doc).find((x) => /^\s*(>|›|next)\s*$/i.test(x.textContent));
     if (!a) return null;
     try { return new URL(a.getAttribute('href'), base).href; } catch { return null; }
   }
@@ -220,6 +265,28 @@
     u = u.trim();
     if (/^\/\/(images|samples|thumbnails)\//.test(u)) u = 'https://wimg.rule34.xxx' + u.slice(1);
     try { return new URL(u, base).href; } catch { return null; }
+  }
+
+  // Tag sidebar on the post page: <li class="tag-type-artist tag"><a href="...tags=foo">foo</a> <span>123</span></li>
+  function parseTagGroups(doc, base) {
+    const groups = new Map();
+    for (const li of $$('li[class*="tag-type-"]', doc)) {
+      const type = (li.className.match(/tag-type-([\w-]+)/) || [])[1];
+      if (!type) continue;
+      const a = $$('a', li).find((x) => /[?&]tags=/.test(x.getAttribute('href') || '') && x.textContent.trim() !== '?');
+      if (!a) continue;
+      let tag = null;
+      try { tag = new URL(a.getAttribute('href'), base).searchParams.get('tags'); } catch { /* ignore */ }
+      tag = (tag || a.textContent.trim().replace(/\s+/g, '_')).trim();
+      if (!tag) continue;
+      const countEl = $('.tag-count', li);
+      const count = (countEl ? countEl.textContent : (li.textContent.match(/(\d+)\s*$/) || [])[1] || '').trim();
+      if (!groups.has(type)) groups.set(type, []);
+      groups.get(type).push({ tag, count });
+    }
+    if (!groups.size) return null;
+    const rank = (t) => { const i = TAG_ORDER.indexOf(t); return i < 0 ? 99 : i; };
+    return [...groups.entries()].sort((x, y) => rank(x[0]) - rank(y[0])).map(([type, tags]) => ({ type, tags }));
   }
 
   function parseView(html, base) {
@@ -251,7 +318,12 @@
     const ext = (dot > 0 ? fname.slice(dot + 1) : 'jpg').toLowerCase();
     const md5 = dot > 0 ? fname.slice(0, dot) : fname;
     const type = /^(mp4|webm|m4v|mov|mkv|ogv)$/.test(ext) ? 'video' : ext === 'gif' ? 'gif' : 'image';
-    return { fileUrl, sampleUrl: imgUrl && /\/samples\//.test(imgUrl) ? imgUrl : null, type, ext, md5 };
+    return {
+      fileUrl,
+      sampleUrl: imgUrl && /\/samples\//.test(imgUrl) ? imgUrl : null,
+      type, ext, md5,
+      tagGroups: parseTagGroups(doc, base),
+    };
   }
 
   const displayUrlOf = (info) => (info.type === 'image' && S.useSample && info.sampleUrl ? info.sampleUrl : info.fileUrl);
@@ -286,7 +358,7 @@
     }
   }
 
-  // Resolve queue: fetch post pages to find the original file URL.
+  // Resolve queue: fetch post pages to find the original file URL and categorised tags.
   const queue = [];
   let active = 0;
   const MAX_CONCURRENT = 3;
@@ -314,6 +386,7 @@
         .then((html) => {
           job.item.info = parseView(html, job.item.postUrl);
           setBadge(job.item);
+          if (G.open && G.items[G.idx] === job.item) updateBar();
           job.res(job.item.info);
         })
         .catch((err) => { job.item.p = null; job.rej(err); })
@@ -353,6 +426,7 @@
     exhausted: false,
     loading: null,
     blacklist: [],
+    fsByUs: false,
   };
   let view = null; // { item, el, natW, natH, zoom, tx, ty, dw, dh, ready }
 
@@ -401,7 +475,7 @@
         }
         if (!G.nextPageUrl) G.exhausted = true;
       } catch (e) {
-        toast('Failed to load next page: ' + e.message);
+        toast('Failed to load next page: ' + e.message, 4000);
       } finally {
         G.loading = null;
         if (G.open) updateBar();
@@ -417,8 +491,8 @@
   const CSS = `
 html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
 #r34g, #r34g-panel, #r34g-toasts, #r34g-fab { font: 13px/1.4 system-ui, -apple-system, Segoe UI, sans-serif; color: #ddd; }
-#r34g[hidden], #r34g-panel[hidden] { display: none !important; }
-#r34g { position: fixed; inset: 0; z-index: 2147483000; background: rgba(0,0,0,.96); display: flex; outline: none; }
+#r34g[hidden], #r34g-panel[hidden], #r34g [hidden] { display: none !important; }
+#r34g { position: fixed; inset: 0; z-index: 2147483000; background: #000; display: flex; outline: none; }
 #r34g * { box-sizing: border-box; }
 #r34g .r34g-main { position: relative; flex: 1 1 auto; min-width: 0; overflow: hidden; }
 #r34g .r34g-stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
@@ -428,22 +502,38 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
 #r34g.r34g-pan .r34g-stage { cursor: grab; }
 #r34g.r34g-dragging .r34g-stage { cursor: grabbing; }
 #r34g.r34g-idle .r34g-stage { cursor: none; }
-#r34g .r34g-bar { position: absolute; top: 0; left: 0; right: 0; z-index: 2; display: flex; gap: 6px; align-items: center; padding: 6px 8px 14px;
-  background: linear-gradient(rgba(0,0,0,.8), rgba(0,0,0,0)); transition: opacity .25s; pointer-events: none; }
-#r34g .r34g-bar > * { pointer-events: auto; }
-#r34g.r34g-idle .r34g-bar, #r34g.r34g-idle .r34g-tags { opacity: 0; }
-#r34g .r34g-count { font-weight: 600; min-width: 64px; }
+
+/* Top bar: hidden until the mouse goes near the top. The counter also flashes briefly on navigation. */
+#r34g .r34g-bar { position: absolute; top: 0; left: 0; right: 0; z-index: 3; display: flex; gap: 6px; align-items: center; padding: 6px 8px 16px; pointer-events: none; }
+#r34g .r34g-bar::before { content: ''; position: absolute; inset: 0; background: linear-gradient(rgba(0,0,0,.85), rgba(0,0,0,0)); opacity: 0; transition: opacity .15s; z-index: -1; }
+#r34g .r34g-bar > * { opacity: 0; transition: opacity .15s; }
+#r34g.r34g-barshow .r34g-bar::before, #r34g.r34g-barshow .r34g-bar > * { opacity: 1; pointer-events: auto; }
+#r34g.r34g-countshow .r34g-bar > .r34g-count { opacity: 1; }
+#r34g .r34g-count { font-weight: 600; min-width: 64px; text-shadow: 0 0 3px #000, 0 0 6px #000; }
 #r34g .r34g-meta { color: #999; font-size: 12px; white-space: nowrap; }
-#r34g .r34g-spacer { flex: 1; pointer-events: none; }
+#r34g .r34g-spacer { flex: 1; }
+#r34g.r34g-barshow .r34g-bar > .r34g-spacer { pointer-events: none; }
 #r34g .r34g-bar a { color: #8ab4f8; text-decoration: none; }
 #r34g .r34g-btn, #r34g-panel .r34g-btn { background: rgba(255,255,255,.08); color: #ddd; border: 1px solid rgba(255,255,255,.18); border-radius: 4px;
   padding: 2px 8px; cursor: pointer; font: inherit; line-height: 1.5; }
 #r34g .r34g-btn:hover, #r34g-panel .r34g-btn:hover { background: rgba(255,255,255,.2); }
-#r34g .r34g-tags { position: absolute; top: 34px; left: 8px; right: 8px; z-index: 2; font-size: 12px; color: #888; white-space: nowrap; overflow: hidden;
-  text-overflow: ellipsis; transition: opacity .25s; padding: 2px 4px; border-radius: 4px; }
-#r34g .r34g-tags:hover { white-space: normal; background: rgba(0,0,0,.85); }
-#r34g .r34g-tags a { color: #8ab4f8; margin-right: 8px; text-decoration: none; }
+#r34g .r34g-btn.on { background: rgba(68,170,255,.3); border-color: #4af; }
+
+#r34g .r34g-tags { position: absolute; top: 40px; right: 8px; z-index: 4; width: 340px; max-width: calc(100% - 16px); max-height: calc(100% - 56px); overflow-y: auto;
+  background: rgba(18,18,18,.96); border: 1px solid #333; border-radius: 6px; padding: 8px 10px; font-size: 12px; scrollbar-width: thin; }
+#r34g .r34g-tags h4 { margin: 8px 0 3px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: #777; }
+#r34g .r34g-tags h4:first-child { margin-top: 0; }
+#r34g .r34g-tags ul { list-style: none; margin: 0; padding: 0; }
+#r34g .r34g-tags li { display: flex; justify-content: space-between; gap: 8px; padding: 1px 0; }
+#r34g .r34g-tags a { color: #8ab4f8; text-decoration: none; overflow-wrap: anywhere; }
 #r34g .r34g-tags a:hover { text-decoration: underline; }
+#r34g .r34g-tags .n { color: #666; }
+#r34g .r34g-tags .tt-copyright a { color: #d58cff; }
+#r34g .r34g-tags .tt-character a { color: #7dd87d; }
+#r34g .r34g-tags .tt-artist a { color: #ff7a7a; }
+#r34g .r34g-tags .tt-metadata a, #r34g .r34g-tags .tt-meta a { color: #ffb35c; }
+#r34g .r34g-tags .note { color: #777; font-style: italic; margin-bottom: 4px; }
+
 #r34g .r34g-thumbs { position: relative; width: 132px; flex: none; overflow-y: auto; background: #111; padding: 4px; scrollbar-width: thin; }
 #r34g.r34g-nothumbs .r34g-thumbs { display: none; }
 #r34g .r34g-t { position: relative; margin: 0 0 4px; cursor: pointer; border: 2px solid transparent; border-radius: 3px; overflow: hidden; min-height: 48px; background: #000; }
@@ -454,17 +544,20 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
 #r34g .r34g-dl { position: absolute; top: 2px; left: 2px; background: rgba(20,120,40,.85); color: #fff; font-size: 10px; padding: 0 4px; border-radius: 3px; }
 #r34g .r34g-spin { position: absolute; right: 14px; bottom: 14px; width: 22px; height: 22px; border: 3px solid rgba(255,255,255,.2); border-top-color: #4af;
   border-radius: 50%; animation: r34g-spin .8s linear infinite; z-index: 2; }
-#r34g .r34g-spin[hidden] { display: none; }
 @keyframes r34g-spin { to { transform: rotate(360deg); } }
+#r34g .r34g-osd { position: absolute; left: 50%; bottom: 72px; transform: translateX(-50%); z-index: 3; background: rgba(0,0,0,.7); padding: 4px 12px;
+  border-radius: 4px; font-variant-numeric: tabular-nums; pointer-events: none; opacity: 0; transition: opacity .2s; }
+#r34g .r34g-osd.on { opacity: 1; transition: none; }
 #r34g .r34g-msg { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); background: rgba(30,30,30,.95); padding: 14px 18px;
   border-radius: 6px; text-align: center; z-index: 3; max-width: 80%; }
 #r34g .r34g-msg a { color: #8ab4f8; margin: 0 6px; }
-#r34g-toasts { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 2147483002; display: flex; flex-direction: column;
-  align-items: center; gap: 6px; pointer-events: none; }
-#r34g-toasts > div { background: rgba(20,20,20,.92); border: 1px solid #333; padding: 6px 12px; border-radius: 5px; transition: opacity .3s; pointer-events: auto; }
+
+#r34g-toasts { position: fixed; right: 16px; bottom: 16px; z-index: 2147483002; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; pointer-events: none; }
+#r34g-toasts > div { background: rgba(20,20,20,.92); border: 1px solid #333; padding: 6px 12px; border-radius: 5px; transition: opacity .25s; pointer-events: auto; max-width: 420px; }
 #r34g-toasts a { color: #8ab4f8; }
+
 #r34g-panel { position: fixed; inset: 0; z-index: 2147483001; background: rgba(0,0,0,.5); display: flex; align-items: center; justify-content: center; }
-#r34g-panel .r34g-pi { background: #1b1b1b; border: 1px solid #333; border-radius: 8px; padding: 16px 20px; max-width: 640px; width: 92vw; max-height: 86vh; overflow: auto; }
+#r34g-panel .r34g-pi { background: #1b1b1b; border: 1px solid #333; border-radius: 8px; padding: 16px 20px; max-width: 660px; width: 92vw; max-height: 86vh; overflow: auto; }
 #r34g-panel h2 { margin: 0 0 10px; font-size: 16px; color: #fff; }
 #r34g-panel h3 { margin: 14px 0 6px; font-size: 13px; color: #aaa; text-transform: uppercase; letter-spacing: .04em; }
 #r34g-panel table { border-collapse: collapse; width: 100%; }
@@ -473,6 +566,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
 #r34g-panel .r34g-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px solid #262626; }
 #r34g-panel input[type=text], #r34g-panel input[type=number], #r34g-panel select { background: #111; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 2px 6px; font: inherit; }
 #r34g-panel input[type=text] { width: 240px; }
+#r34g-panel input[type=number] { width: 80px; }
 #r34g-panel .r34g-key { min-width: 64px; }
 #r34g-panel .r34g-key.rec { background: #4af; color: #000; }
 #r34g-panel .r34g-foot { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
@@ -482,7 +576,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
 #r34g-fab:hover { opacity: 1; }
 `;
 
-  let overlay, stage, thumbsEl, barEls = {}, spinEl, msgEl, tagsEl, panel, panelInner, toastsEl;
+  let overlay, stage, bar, thumbsEl, barEls = {}, spinEl, msgEl, tagsEl, osdEl, panel, panelInner, toastsEl;
 
   function injectStyle() {
     if ($('#r34g-style')) return;
@@ -497,9 +591,12 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     barEls.post = h('a', { target: '_blank', rel: 'noopener', text: 'post', title: 'Open post page' });
     barEls.meta = h('span', { class: 'r34g-meta' });
     barEls.fit = btn('fit', '', 'Toggle fit / reset zoom');
-    const bar = h('div', { class: 'r34g-bar' },
+    barEls.tags = btn('tags', 'Tags ▾', 'Show tags');
+    bar = h('div', { class: 'r34g-bar' },
       barEls.count, barEls.post, barEls.meta, h('span', { class: 'r34g-spacer' }),
+      barEls.tags,
       barEls.fit,
+      btn('copyLink', '🔗 Copy link', 'Copy original file link'),
       btn('download', '⬇ Download', 'Download original'),
       btn('thumbs', '☰', 'Toggle thumbnails'),
       btn('settings', '⚙', 'Settings'),
@@ -519,8 +616,9 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     stage = h('div', { class: 'r34g-stage' });
     spinEl = h('div', { class: 'r34g-spin', hidden: true });
     msgEl = h('div', { class: 'r34g-msg', hidden: true });
-    tagsEl = h('div', { class: 'r34g-tags' });
-    const main = h('div', { class: 'r34g-main' }, stage, bar, tagsEl, spinEl, msgEl);
+    tagsEl = h('div', { class: 'r34g-tags', hidden: true });
+    osdEl = h('div', { class: 'r34g-osd' });
+    const main = h('div', { class: 'r34g-main' }, stage, bar, tagsEl, spinEl, msgEl, osdEl);
     thumbsEl = h('div', { class: 'r34g-thumbs' });
     overlay = h('div', { id: 'r34g', tabindex: '-1', hidden: true }, main, thumbsEl);
     if (!S.showThumbs) overlay.classList.add('r34g-nothumbs');
@@ -533,15 +631,16 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     }, { passive: true });
 
     overlay.addEventListener('wheel', onWheel, { passive: false });
-    overlay.addEventListener('mousemove', poke);
+    overlay.addEventListener('mousemove', onMouseMove);
+    overlay.addEventListener('mouseleave', () => scheduleHideBar());
+    overlay.addEventListener('mousedown', (e) => { if (e.button === 2) { rmb.down = true; rmb.used = false; } });
+    window.addEventListener('mouseup', (e) => { if (e.button === 2) rmb.down = false; }, true);
+    overlay.addEventListener('contextmenu', (e) => { if (rmb.used) { e.preventDefault(); rmb.used = false; } });
     stage.addEventListener('pointerdown', onPointerDown);
     stage.addEventListener('pointermove', onPointerMove);
     stage.addEventListener('pointerup', onPointerEnd);
     stage.addEventListener('pointercancel', onPointerEnd);
-    stage.addEventListener('dblclick', (e) => {
-      if (!view || e.target !== view.el || e.target.tagName !== 'IMG') return;
-      if (view.zoom !== 1) { view.zoom = 1; layout(true); } else zoomAt(e.clientX, e.clientY, 2.5);
-    });
+    stage.addEventListener('dblclick', onDblClick);
     new ResizeObserver(() => layout(false)).observe(stage);
   }
 
@@ -565,25 +664,59 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     if (downloaded.has(item.id) && !$('.r34g-dl', el)) el.append(h('span', { class: 'r34g-dl', text: '✓' }));
   }
 
-  function toast(text, ms = 2200, link) {
+  // toast(text, ms) returns a handle; handle.set(text, ms) replaces its text in place. ms = 0 keeps it until replaced.
+  function toast(text, ms = S.toastMs, link) {
     injectStyle();
-    if (!toastsEl) { toastsEl = h('div', { id: 'r34g-toasts' }); document.body.append(toastsEl); }
-    const t = h('div', { text });
-    if (link) t.append(' ', h('a', { href: link.href, target: '_blank', rel: 'noopener', text: link.text }));
-    toastsEl.append(t);
+    if (!toastsEl || !toastsEl.isConnected) { toastsEl = h('div', { id: 'r34g-toasts' }); document.body.append(toastsEl); }
+    const el = h('div');
+    let timer = 0;
+    const api = {
+      set(t, ms2 = S.toastMs, link2) {
+        el.textContent = t;
+        el.style.opacity = '';
+        if (link2) el.append(' ', h('a', { href: link2.href, target: '_blank', rel: 'noopener', text: link2.text }));
+        clearTimeout(timer);
+        if (ms2 > 0) timer = setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 250); }, ms2);
+        return api;
+      },
+      close() { clearTimeout(timer); el.remove(); },
+    };
+    toastsEl.append(el);
     while (toastsEl.children.length > 4) toastsEl.firstChild.remove();
-    setTimeout(() => { t.style.opacity = '0'; setTimeout(() => t.remove(), 300); }, ms);
+    return api.set(text, ms, link);
   }
 
-  let idleTimer = 0;
-  function poke() {
-    if (!overlay) return;
+  /* --- bar / counter / cursor visibility --- */
+  let idleTimer = 0, barTimer = 0, countTimer = 0, osdTimer = 0;
+  const BAR_ZONE = 64; // px from the top of the screen that reveal the bar
+
+  function onMouseMove(e) {
     overlay.classList.remove('r34g-idle');
     clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => {
-      if (overlay.matches(':hover') && $('.r34g-bar:hover, .r34g-tags:hover, .r34g-thumbs:hover', overlay)) return poke();
-      overlay.classList.add('r34g-idle');
-    }, 2500);
+    idleTimer = setTimeout(() => overlay.classList.add('r34g-idle'), 2000);
+    const inZone = e.clientY < BAR_ZONE && !thumbsEl.contains(e.target);
+    if (inZone || bar.contains(e.target) || tagsEl.contains(e.target)) showBar();
+    else scheduleHideBar();
+  }
+  function showBar() {
+    clearTimeout(barTimer);
+    overlay.classList.add('r34g-barshow');
+  }
+  function scheduleHideBar() {
+    if (!overlay || !tagsEl.hidden) return; // keep the bar while the tag list is open
+    clearTimeout(barTimer);
+    barTimer = setTimeout(() => overlay.classList.remove('r34g-barshow'), S.barHideMs);
+  }
+  function flashCounter() {
+    overlay.classList.add('r34g-countshow');
+    clearTimeout(countTimer);
+    countTimer = setTimeout(() => overlay.classList.remove('r34g-countshow'), S.counterMs);
+  }
+  function osd(text) {
+    osdEl.textContent = text;
+    osdEl.classList.add('on');
+    clearTimeout(osdTimer);
+    osdTimer = setTimeout(() => osdEl.classList.remove('on'), 700);
   }
 
   const setSpinner = (on) => { if (spinEl) spinEl.hidden = !on; };
@@ -604,13 +737,39 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     if (downloaded.has(item.id)) parts.push('✓ downloaded');
     barEls.meta.textContent = parts.join(' · ');
     barEls.fit.textContent = view && view.zoom !== 1 ? 'Reset zoom' : S.fitMode === 'fill' ? 'Fit: fill' : 'Fit: whole';
-    if (tagsEl.dataset.id !== item.id) {
-      tagsEl.dataset.id = item.id;
-      tagsEl.textContent = '';
-      for (const t of item.tags) {
-        tagsEl.append(h('a', { href: '/index.php?page=post&s=list&tags=' + encodeURIComponent(t), text: t.replace(/_/g, ' ') }));
+    barEls.tags.classList.toggle('on', !tagsEl.hidden);
+    if (!tagsEl.hidden) renderTags();
+  }
+
+  function renderTags() {
+    const item = G.items[G.idx];
+    if (!item) return;
+    const groups = item.info?.tagGroups;
+    const key = item.id + (groups ? ':c' : item.info ? ':n' : ':l');
+    if (tagsEl.dataset.key === key) return;
+    tagsEl.dataset.key = key;
+    tagsEl.textContent = '';
+    const link = (t, count) => h('li', {},
+      h('a', { href: '/index.php?page=post&s=list&tags=' + encodeURIComponent(t), text: t.replace(/_/g, ' ') }),
+      count ? h('span', { class: 'n', text: count }) : null);
+    if (groups) {
+      for (const g of groups) {
+        tagsEl.append(h('div', { class: 'tt-' + g.type },
+          h('h4', { text: TAG_LABELS[g.type] || g.type }),
+          h('ul', {}, ...g.tags.map((t) => link(t.tag, t.count)))));
       }
+    } else {
+      tagsEl.append(h('div', { class: 'note', text: item.info ? 'Categories not found on the post page.' : 'Loading categories…' }),
+        h('ul', {}, ...item.tags.map((t) => link(t))));
     }
+    tagsEl.scrollTop = 0;
+  }
+
+  function toggleTags(force) {
+    const open = force ?? tagsEl.hidden;
+    tagsEl.hidden = !open;
+    if (open) { showBar(); resolve(G.items[G.idx], true).catch(() => {}); } else scheduleHideBar();
+    updateBar();
   }
 
   function highlightThumb() {
@@ -644,6 +803,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     G.idx = i;
     const v = view = { item, el: null, natW: 0, natH: 0, zoom: 1, tx: 0, ty: 0, dw: 0, dh: 0, ready: false };
     updateBar();
+    flashCounter();
     highlightThumb();
     setSpinner(true);
 
@@ -777,13 +937,36 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     zoomAt(r.left + r.width / 2, r.top + r.height / 2, f);
   }
 
+  function resetZoom() {
+    if (!view) return;
+    view.zoom = 1;
+    layout(true);
+  }
+
   function pan(dx, dy) {
     if (!view) return;
     view.tx += dx; view.ty += dy;
     layout(false);
   }
 
-  /* --- wheel: ctrl/pinch = zoom, otherwise scroll overflow or navigate --- */
+  // Is a client point on the media (and not on a video's native control strip)?
+  function onMedia(cx, cy) {
+    const v = view;
+    if (!v || !v.el || !v.dw) return false;
+    const r = v.el.getBoundingClientRect();
+    if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) return false;
+    if (v.el.tagName === 'VIDEO' && cy > Math.min(r.bottom, stage.getBoundingClientRect().bottom) - 70) return false;
+    return true;
+  }
+
+  function onDblClick(e) {
+    if (!onMedia(e.clientX, e.clientY)) return;
+    e.preventDefault();
+    if (view.zoom !== 1) resetZoom(); else zoomAt(e.clientX, e.clientY, 2.5);
+  }
+
+  /* --- wheel: ctrl/right-button/pinch = zoom, otherwise scroll overflow or navigate --- */
+  const rmb = { down: false, used: false };
   let wheelAcc = 0, edgeAcc = 0, wheelTimer = 0, wheelLocked = false;
   function bumpWheel() {
     clearTimeout(wheelTimer);
@@ -799,13 +982,15 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     if (panel && !panel.hidden) return;
     const mult = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? stage.clientHeight : 1;
     let dx = e.deltaX * mult, dy = e.deltaY * mult;
-    if (e.ctrlKey || e.metaKey) {
+    const rightHeld = rmb.down || (e.buttons & 2);
+    if (e.ctrlKey || e.metaKey || rightHeld) {
       e.preventDefault();
-      if (stage.contains(e.target)) zoomAt(e.clientX, e.clientY, Math.exp(-clamp(dy, -100, 100) / 200));
-      else zoomCenter(Math.exp(-clamp(dy, -100, 100) / 200));
+      if (rightHeld) rmb.used = true;
+      const f = Math.exp(-clamp(dy || dx, -100, 100) / 200);
+      if (stage.contains(e.target)) zoomAt(e.clientX, e.clientY, f); else zoomCenter(f);
       return;
     }
-    if (!stage.contains(e.target)) return; // let the thumbnail strip scroll normally
+    if (!stage.contains(e.target)) return; // let the thumbnail strip and tag list scroll normally
     e.preventDefault();
     const v = view;
     if (!v || !v.dw) return;
@@ -836,11 +1021,9 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
 
   function onPointerDown(e) {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (!tagsEl.hidden) { e.preventDefault(); toggleTags(false); return; } // a click outside just closes the tag list
     const t = e.target;
-    if (t.tagName === 'VIDEO' && e.pointerType === 'mouse') {
-      const r = t.getBoundingClientRect();
-      if (e.clientY > Math.min(r.bottom, stage.clientHeight) - 70) return; // leave native controls alone
-    }
+    if (t.tagName === 'VIDEO' && e.pointerType === 'mouse' && !onMedia(e.clientX, e.clientY)) return; // native controls
     if (t.tagName !== 'VIDEO') e.preventDefault();
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
     try { stage.setPointerCapture(e.pointerId); } catch { /* ignore */ }
@@ -903,6 +1086,14 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     }
   }
 
+  function seek(dir) {
+    const v = curVideo();
+    if (!v || !isFinite(v.duration)) return;
+    const step = Math.max(1, +S.seekStep || 5);
+    v.currentTime = clamp(v.currentTime + dir * step, 0, Math.max(0, v.duration - 0.05));
+    osd(`${dir > 0 ? '+' : '−'}${step}s   ${fmtTime(v.currentTime)} / ${fmtTime(v.duration)}`);
+  }
+
   function fileName(item, info) {
     const tags = item.tags.slice(0, 6).join('_').replace(/\//g, '_');
     const vals = { id: item.id, md5: info.md5, ext: info.ext, tags };
@@ -912,7 +1103,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     return n;
   }
 
-  function blobDownload(url, name) {
+  function blobDownload(url, name, onProgress) {
     return new Promise((res, rej) => {
       const save = (blob) => {
         const u = URL.createObjectURL(blob);
@@ -926,6 +1117,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
       if (GM.xhr) {
         GM.xhr({
           method: 'GET', url, responseType: 'blob', headers: { Referer: location.origin + '/' },
+          onprogress: onProgress,
           onload: (r) => (r.status >= 200 && r.status < 300 ? save(r.response) : rej(new Error('HTTP ' + r.status))),
           onerror: () => rej(new Error('Network error')),
         });
@@ -939,32 +1131,48 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     const item = G.items[G.idx];
     if (!item) return;
     let info;
-    try { info = await resolve(item, true); } catch (e) { toast('Could not find file: ' + e.message); return; }
+    try { info = await resolve(item, true); } catch (e) { toast('Could not find file: ' + e.message, 4000); return; }
     const url = info.fileUrl;
     const name = fileName(item, info);
-    toast('Downloading ' + name + '…', 1500);
+    const t = toast('Downloading ' + name + '…', 0);
+    const progress = (e) => { if (e && e.total > 0) t.set(`Downloading ${name}… ${Math.round((e.loaded / e.total) * 100)}%`, 0); };
     const done = () => {
       markDownloaded(item.id);
       setBadge(item);
       if (G.items[G.idx] === item) updateBar();
-      toast('Saved ' + name);
+      t.set('Saved ' + name);
     };
-    const fallback = () => blobDownload(url, name).then(done, (e) => toast('Download failed (' + e.message + ').', 6000, { href: url, text: 'Open file' }));
+    const fail = (e) => t.set('Download failed (' + (e?.message || e?.error || 'error') + ').', 6000, { href: url, text: 'Open file' });
+    const fallback = () => blobDownload(url, name, progress).then(done, fail);
     if (GM.download) {
       try {
-        GM.download({ url, name, saveAs: false, headers: { Referer: location.origin + '/' }, onload: done, onerror: fallback, ontimeout: fallback });
+        GM.download({ url, name, saveAs: false, headers: { Referer: location.origin + '/' }, onprogress: progress, onload: done, onerror: fallback, ontimeout: fallback });
       } catch { fallback(); }
     } else fallback();
   }
 
+  async function copyLink() {
+    const item = G.items[G.idx];
+    if (!item) return;
+    let info;
+    try { info = await resolve(item, true); } catch (e) { toast('Could not find file: ' + e.message, 4000); return; }
+    try {
+      if (GM.clip) GM.clip(info.fileUrl, 'text');
+      else await navigator.clipboard.writeText(info.fileUrl);
+      toast('Copied file link');
+    } catch {
+      toast('Copy failed.', 5000, { href: info.fileUrl, text: 'Open file' });
+    }
+  }
+
   function fitAction() {
     if (!view) return;
-    if (view.zoom !== 1) { view.zoom = 1; layout(true); }
+    if (view.zoom !== 1) resetZoom();
     else {
       S.fitMode = S.fitMode === 'fill' ? 'contain' : 'fill';
       saveSettings();
       layout(true);
-      toast(S.fitMode === 'fill' ? 'Fit: fill (scroll along the long side)' : 'Fit: whole file on screen', 1200);
+      toast(S.fitMode === 'fill' ? 'Fit: fill (scroll along the long side)' : 'Fit: whole file on screen');
     }
     updateBar();
   }
@@ -981,54 +1189,80 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     next: () => {
       if (G.idx < G.items.length - 1) return show(G.idx + 1);
       if (G.exhausted) return toast('End of results');
-      toast('Loading more…', 1200);
+      toast('Loading more…');
       loadMore().then((n) => { if (n && G.open) show(G.idx + 1); });
     },
     prev: () => { if (G.idx > 0) show(G.idx - 1); },
     nextVid: () => jumpVid(1),
     prevVid: () => jumpVid(-1),
+    seekFwd: () => seek(1),
+    seekBack: () => seek(-1),
+    play: () => { const v = curVideo(); if (v) { if (v.paused) v.play().catch(() => {}); else v.pause(); } },
+    mute: () => {
+      const v = curVideo();
+      if (v) { v.muted = !v.muted; osd(v.muted ? 'Muted' : 'Sound on'); return; }
+      S.muted = !S.muted;
+      saveSettings();
+      toast(S.muted ? 'Videos muted' : 'Videos unmuted');
+    },
     fit: fitAction,
     zoomIn: () => zoomCenter(1.25),
     zoomOut: () => zoomCenter(0.8),
     download: downloadCurrent,
-    play: () => { const v = curVideo(); if (v) { if (v.paused) v.play().catch(() => {}); else v.pause(); } },
-    mute: () => {
-      const v = curVideo();
-      if (v) { v.muted = !v.muted; return; }
-      S.muted = !S.muted;
-      saveSettings();
-      toast(S.muted ? 'Videos muted' : 'Videos unmuted', 1000);
-    },
+    copyLink,
     openPost: () => { const it = G.items[G.idx]; if (it) window.open(it.postUrl, '_blank', 'noopener'); },
+    tags: () => toggleTags(),
     thumbs: toggleThumbs,
     help: () => (panel && !panel.hidden && panel.dataset.kind === 'help' ? closePanel() : openPanel('help')),
   };
 
   /* ------------------------------------------------------------------ *
-   * Open / close
+   * Open / close / fullscreen
    * ------------------------------------------------------------------ */
   let hoverId = null;
+
+  function enterFullscreen() {
+    if (!S.fullscreen || document.fullscreenElement || !document.documentElement.requestFullscreen) return;
+    document.documentElement.requestFullscreen({ navigationUI: 'hide' })
+      .then(() => { G.fsByUs = true; })
+      .catch(() => { /* needs a click or key press; ignore otherwise */ });
+  }
+  function exitFullscreen() {
+    const ours = G.fsByUs;
+    G.fsByUs = false;
+    if (ours && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  }
+  // Esc while fullscreen is swallowed by the browser, so leaving fullscreen closes the gallery too.
+  document.addEventListener('fullscreenchange', () => {
+    if (!document.fullscreenElement && G.fsByUs) {
+      G.fsByUs = false;
+      if (G.open) closeGallery();
+    }
+  });
 
   function openGallery(start) {
     initItems();
     if (!G.items.length) { toast('No posts found on this page'); return; }
     build();
+    enterFullscreen();
     overlay.hidden = false;
     document.documentElement.classList.add('r34g-lock');
     G.open = true;
     overlay.focus({ preventScroll: true });
     const hovered = hoverId && G.byId.get(hoverId);
     show(start ?? (hovered ? hovered.idx : G.idx));
-    poke();
   }
 
   function closeGallery() {
     if (!G.open) return;
     teardown();
     closePanel();
+    tagsEl.hidden = true;
+    overlay.classList.remove('r34g-barshow', 'r34g-countshow');
     overlay.hidden = true;
     document.documentElement.classList.remove('r34g-lock');
     G.open = false;
+    exitFullscreen();
     const it = G.items[G.idx];
     if (it && it.pageEl) it.pageEl.scrollIntoView({ block: 'center' });
   }
@@ -1075,12 +1309,13 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     tbl.append(h('tr', {}, h('td', { text: 'Close gallery / panel' }), h('td', {}, kbd('Escape')), h('td')));
     const mouse = h('table');
     for (const [k, d] of [
-      ['Ctrl + wheel, pinch, Ctrl +/−', 'Zoom at cursor (page zoom is blocked while the gallery is open)'],
+      ['Ctrl + wheel, right-click + wheel, pinch, Ctrl +/−', 'Zoom at cursor (page zoom is blocked while the gallery is open)'],
       ['Ctrl + 0', 'Reset zoom'],
       ['Drag', 'Pan a zoomed or overflowing file'],
       ['Wheel', 'Scroll an overflowing file; otherwise next/previous. Keep scrolling past the edge to move on.'],
-      ['Double-click image', 'Zoom 2.5× / reset'],
+      ['Double-click', 'Zoom 2.5× / reset'],
       ['Click backdrop', 'Close gallery'],
+      ['Mouse to top edge', 'Show the toolbar'],
     ]) mouse.append(h('tr', {}, h('td', {}, h('kbd', { text: k })), h('td', { text: d })));
     panelInner.append(
       h('h2', { text: 'Rule34 Gallery: keys' }),
@@ -1100,6 +1335,12 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
       i.addEventListener('change', () => { S[key] = i.checked; saveSettings(); after?.(); });
       return row(label, i);
     };
+    const num = (key, label, min, max, step = 1) => {
+      const i = h('input', { type: 'number', min: String(min), max: String(max), step: String(step) });
+      i.value = S[key];
+      i.addEventListener('change', () => { S[key] = clamp(+i.value || 0, min, max); i.value = S[key]; saveSettings(); });
+      return row(label, i);
+    };
     const relayout = () => { if (G.open) layout(true); };
     const reshow = () => { if (G.open) show(G.idx); };
 
@@ -1110,10 +1351,6 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     const fname = h('input', { type: 'text' });
     fname.value = S.filename;
     fname.addEventListener('change', () => { S.filename = fname.value.trim() || DEFAULTS.filename; saveSettings(); });
-
-    const pre = h('input', { type: 'number', min: '0', max: '6' });
-    pre.value = S.prefetch;
-    pre.addEventListener('change', () => { S.prefetch = clamp(parseInt(pre.value, 10) || 0, 0, 6); saveSettings(); });
 
     const keysTbl = h('table');
     for (const [a, label] of ACTIONS) {
@@ -1129,21 +1366,28 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     panelInner.append(
       h('h2', { text: 'Rule34 Gallery: settings' }),
       h('h3', { text: 'Viewer' }),
+      chk('fullscreen', 'Go fullscreen when the gallery opens'),
       row('Default fit', fitSel),
       chk('upscale', 'Upscale files smaller than the screen', relayout),
       chk('useSample', 'Show resized sample instead of original (faster; download is always original)', reshow),
       chk('wheelNav', 'Mouse wheel moves to next/previous when the file fits'),
       chk('clickBackdropClose', 'Click empty backdrop to close'),
-      chk('gifsAsVideos', 'Count GIFs as videos for next/previous video'),
+      chk('blacklist', 'Hide posts matching my rule34 tag blacklist'),
+      num('prefetch', 'Preload next N files', 0, 6),
+      h('h3', { text: 'Video' }),
       chk('autoplay', 'Autoplay videos'),
       chk('loopVideo', 'Loop videos', () => { const v = curVideo(); if (v) v.loop = S.loopVideo; }),
-      chk('blacklist', 'Hide posts matching my rule34 tag blacklist'),
-      row('Preload next N files', pre),
+      chk('gifsAsVideos', 'Count GIFs as videos for next/previous video'),
+      num('seekStep', 'Seek step (seconds)', 1, 120),
+      h('h3', { text: 'Timing (milliseconds)' }),
+      num('barHideMs', 'Hide toolbar after the mouse leaves the top edge', 0, 10000, 100),
+      num('counterMs', 'Show post counter after moving between posts', 0, 10000, 100),
+      num('toastMs', 'Show notices ("Saved", "Copied") for', 300, 15000, 100),
       h('h3', { text: 'Download' }),
       row('Filename', fname),
       h('div', { class: 'r34g-note', text: 'Tokens: {id} {md5} {ext} {tags}. A "/" makes a subfolder inside your downloads folder (Tampermonkey only).' }),
       h('h3', { text: 'Keys (left hand · right hand)' }),
-      h('div', { class: 'r34g-note', text: 'Click a key, then press the new one. Esc cancels, Backspace clears. A key already used elsewhere is moved here.' }),
+      h('div', { class: 'r34g-note', text: 'Click a key, then press the new one (Shift combos work). Esc cancels, Backspace clears. A key already used elsewhere is moved here.' }),
       keysTbl,
       h('div', { class: 'r34g-foot' },
         h('button', { class: 'r34g-btn', type: 'button', text: 'Reset keys', onclick: () => { for (const [a] of ACTIONS) S.keys[a] = DEFAULT_KEYS[a].slice(); saveSettings(); renderPanel(); } }),
@@ -1159,8 +1403,8 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     recording = null;
     if (e.key === 'Backspace') S.keys[action][slot] = '';
     else if (e.key !== 'Escape') {
-      const k = normKey(e.key);
-      for (const [a] of ACTIONS) S.keys[a] = S.keys[a].map((x) => (normKey(x) === k ? '' : x));
+      const k = comboOf(e);
+      for (const [a] of ACTIONS) S.keys[a] = S.keys[a].map((x) => (normBinding(x) === k ? '' : x));
       S.keys[action][slot] = k;
     }
     saveSettings();
@@ -1195,18 +1439,22 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     if (e.ctrlKey || e.metaKey) {
       const zoomKeys = { '=': 1.25, '+': 1.25, '-': 0.8, '_': 0.8 };
       if (e.key in zoomKeys) { e.preventDefault(); e.stopPropagation(); zoomCenter(zoomKeys[e.key]); }
-      else if (e.key === '0') { e.preventDefault(); e.stopPropagation(); if (view) { view.zoom = 1; layout(true); } }
+      else if (e.key === '0') { e.preventDefault(); e.stopPropagation(); resetZoom(); }
       return;
     }
     if (e.altKey) return;
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeGallery(); return; }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!tagsEl.hidden) toggleTags(false); else closeGallery();
+      return;
+    }
 
     const a = actionFor(e);
     if (!a) return;
     e.preventDefault();
     e.stopPropagation();
-    if (e.repeat && (a === 'download' || a === 'toggle' || a === 'openPost' || a === 'thumbs' || a === 'help')) return;
-    poke();
+    if (e.repeat && ['download', 'copyLink', 'toggle', 'openPost', 'tags', 'thumbs', 'help', 'fit'].includes(a)) return;
     ACT[a]();
   }
 
