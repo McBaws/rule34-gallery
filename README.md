@@ -1,6 +1,10 @@
 # Rule34 Gallery
 
-A userscript that adds a gallery mode to rule34.xxx search results, modelled on the gallery in [4chan X](https://github.com/ccd0/4chan-x). Search for something, press <kbd>G</kbd>, and every result opens in a full-screen viewer. A strip of thumbnails runs down the right side.
+A userscript that adds a gallery mode to rule34.xxx search results, inspired by the gallery in [4chan X](https://github.com/ccd0/4chan-x). 
+
+Search for something, press <kbd>G</kbd>, and every result will open in a full-screen viewer.
+
+
 
 ## Features
 
@@ -22,6 +26,8 @@ The userscript manager checks this repository for updates.
 ## Usage
 
 Open any rule34.xxx search results page. Press <kbd>G</kbd> or click **▦ Gallery** in the bottom-right corner. If the mouse is over a thumbnail, the gallery opens at that post. Press <kbd>Esc</kbd> to close.
+
+It also works on a post page you opened from a search. The gallery loads the first page of that search and starts at the post you were viewing if it's on that page, or at the first result if not.
 
 Move the mouse to the top edge to show the toolbar. It has the tag list, fit mode, copy link, download, thumbnail toggle, settings and help.
 

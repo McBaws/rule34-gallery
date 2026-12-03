@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rule34 Gallery
 // @namespace    rule34-gallery
-// @version      0.2.0
+// @version      0.3.0
 // @description  4chan-X style gallery mode for rule34.xxx search results: fit-to-screen viewer, thumbnail strip, zoom/pan, video seeking, one-key original download, ambidextrous hotkeys.
 // @license      MIT
 // @homepageURL  https://github.com/McBaws/rule34-gallery
@@ -15,6 +15,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_setClipboard
+// @grant        GM_addValueChangeListener
 // @grant        GM_registerMenuCommand
 // @connect      rule34.xxx
 // @run-at       document-idle
@@ -31,13 +32,14 @@
   const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  /* global GM_download, GM_xmlhttpRequest, GM_getValue, GM_setValue, GM_setClipboard, GM_registerMenuCommand */
+  /* global GM_download, GM_xmlhttpRequest, GM_getValue, GM_setValue, GM_setClipboard, GM_addValueChangeListener, GM_registerMenuCommand */
   const GM = {
     download: typeof GM_download === 'function' ? GM_download : null,
     xhr: typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest : null,
     get: typeof GM_getValue === 'function' ? GM_getValue : null,
     set: typeof GM_setValue === 'function' ? GM_setValue : null,
     clip: typeof GM_setClipboard === 'function' ? GM_setClipboard : null,
+    listen: typeof GM_addValueChangeListener === 'function' ? GM_addValueChangeListener : null,
     menu: typeof GM_registerMenuCommand === 'function' ? GM_registerMenuCommand : null,
   };
 
@@ -120,8 +122,6 @@
     gifsAsVideos: true,
     autoplay: true,
     loopVideo: true,
-    muted: true,
-    volume: 0.5,
     seekStep: 5,
     showThumbs: true,
     blacklist: true,
@@ -130,6 +130,7 @@
     barHideMs: 600,
     counterMs: 900,
     toastMs: 1500,
+    openBarMs: 1500,
     filename: 'rule34_{id}.{ext}',
   };
 
@@ -149,8 +150,7 @@
     },
   };
 
-  function loadSettings() {
-    const s = store.get('settings', {}) || {};
+  function normalizeSettings(s) {
     const stored = s.keys || {};
     const migrate = s.keysVersion !== KEYS_VERSION;
     const keys = {};
@@ -160,11 +160,54 @@
       keys[a] = k || DEFAULT_KEYS[a].slice();
     }
     const out = { ...DEFAULTS, ...s, keys, keysVersion: KEYS_VERSION };
-    if (migrate) store.set('settings', out);
+    delete out.muted; // pre-0.3 versions kept audio in settings; it now lives under its own key
+    delete out.volume;
     return out;
   }
-  let S = loadSettings();
-  const saveSettings = () => store.set('settings', S);
+  function loadSettings() {
+    const s = store.get('settings', {}) || {};
+    const out = normalizeSettings(s);
+    if (s.keysVersion !== KEYS_VERSION) store.set('settings', out);
+    return out;
+  }
+  const S = loadSettings();
+
+  // Save only the settings this tab changed, on top of the latest stored copy, so two open tabs
+  // don't overwrite each other's changes with stale values.
+  const snapshot = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, JSON.stringify(v)]));
+  let savedSnap = snapshot(S);
+  function saveSettings() {
+    const now = snapshot(S);
+    const stored = store.get('settings', {}) || {};
+    let changed = false;
+    for (const [k, v] of Object.entries(now)) {
+      if (v !== savedSnap[k]) { stored[k] = S[k]; changed = true; }
+    }
+    savedSnap = now;
+    if (changed) store.set('settings', stored);
+  }
+  function onRemoteSettings(nv) {
+    if (!nv || typeof nv !== 'object') return;
+    Object.assign(S, normalizeSettings(nv));
+    savedSnap = snapshot(S);
+    if (overlay) overlay.classList.toggle('r34g-nothumbs', !S.showThumbs);
+  }
+  if (GM.listen) {
+    GM.listen('settings', (name, oldV, newV, remote) => { if (remote) onRemoteSettings(newV); });
+  } else {
+    window.addEventListener('storage', (e) => {
+      if (e.key === 'r34g:settings' && e.newValue) { try { onRemoteSettings(JSON.parse(e.newValue)); } catch { /* ignore */ } }
+    });
+  }
+
+  // Video mute/volume: stored on their own and read fresh for every video, so the last change in any tab wins.
+  // Muted until the user unmutes once; full volume by default.
+  function getAudio() {
+    const a = store.get('audio', null) || {};
+    const vol = a.volume == null ? 1 : +a.volume;
+    return { muted: a.muted == null ? true : !!a.muted, volume: Number.isFinite(vol) ? clamp(vol, 0, 1) : 1 };
+  }
+  const setAudio = (a) => store.set('audio', { muted: !!a.muted, volume: a.volume });
 
   const downloaded = new Set(store.get('downloaded', []));
   function markDownloaded(id) {
@@ -451,16 +494,27 @@
 
   const isBlacklisted = (it) => G.blacklist.length && it.tokens.some((t) => G.blacklist.includes(t));
 
-  function initItems() {
+  async function initItems() {
     if (G.inited) return;
-    G.inited = true;
     G.blacklist = getBlacklist();
-    const raw = parseThumbs(document, location.href);
-    // Skip thumbs the site itself hid (its own blacklist handling) and ones matching the blacklist cookie.
-    addItems(raw.filter((it) => !(S.blacklist && it.pageEl && it.pageEl.offsetParent === null) && !isBlacklisted(it)));
-    G.nextPageUrl = findNextLink(document, location.href) ||
-      (!hasPaginator(document) && raw.length ? computeNext(location.href, raw.length) : null);
+    if (postView) {
+      // On a post page opened from a search: load only the first results page for those tags.
+      const url = postView.listUrl;
+      const doc = new DOMParser().parseFromString(await getText(url), 'text/html');
+      const raw = parseThumbs(doc, url);
+      addItems(raw.filter((it) => !isBlacklisted(it)));
+      G.nextPageUrl = findNextLink(doc, url) || (!hasPaginator(doc) && raw.length ? computeNext(url, raw.length) : null);
+      const here = G.byId.get(postView.id);
+      G.idx = here ? here.idx : 0;
+    } else {
+      const raw = parseThumbs(document, location.href);
+      // Skip thumbs the site itself hid (its own blacklist handling) and ones matching the blacklist cookie.
+      addItems(raw.filter((it) => !(S.blacklist && it.pageEl && it.pageEl.offsetParent === null) && !isBlacklisted(it)));
+      G.nextPageUrl = findNextLink(document, location.href) ||
+        (!hasPaginator(document) && raw.length ? computeNext(location.href, raw.length) : null);
+    }
     if (!G.nextPageUrl) G.exhausted = true;
+    G.inited = true;
   }
 
   function loadMore() {
@@ -509,20 +563,23 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
 #r34g.r34g-idle .r34g-stage { cursor: none; }
 
 /* Top bar: hidden until the mouse goes near the top. The counter also flashes briefly on navigation. */
-#r34g .r34g-bar { position: absolute; top: 0; left: 0; right: 0; z-index: 3; display: flex; gap: 6px; align-items: center; padding: 6px 8px 16px; pointer-events: none; }
-#r34g .r34g-bar::before { content: ''; position: absolute; inset: 0; background: linear-gradient(rgba(0,0,0,.85), rgba(0,0,0,0)); opacity: 0; transition: opacity .15s; z-index: -1; }
+#r34g .r34g-bar { position: absolute; top: 0; left: 0; right: 0; z-index: 3; display: flex; gap: 6px; align-items: center; padding: 6px 8px; pointer-events: none; }
+#r34g .r34g-bar::before { content: ''; position: absolute; inset: 0; background: rgba(12,12,12,.88); border-bottom: 1px solid rgba(255,255,255,.08);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); opacity: 0; transition: opacity .15s; z-index: -1; }
 #r34g .r34g-bar > * { opacity: 0; transition: opacity .15s; }
 #r34g.r34g-barshow .r34g-bar::before, #r34g.r34g-barshow .r34g-bar > * { opacity: 1; pointer-events: auto; }
 #r34g.r34g-countshow .r34g-bar > .r34g-count { opacity: 1; }
-#r34g .r34g-count { font-weight: 600; min-width: 64px; text-shadow: 0 0 3px #000, 0 0 6px #000; }
-#r34g .r34g-meta { color: #999; font-size: 12px; white-space: nowrap; }
+#r34g .r34g-count { font-weight: 600; color: #fff; padding: 1px 8px; margin-left: -8px; border-radius: 0 4px 4px 0; }
+/* Counter on its own (no bar behind it) gets its own dark backing so it reads on bright images. */
+#r34g.r34g-countshow:not(.r34g-barshow) .r34g-count { background: rgba(12,12,12,.8); }
+#r34g .r34g-meta { color: #d0d0d0; font-size: 12px; white-space: nowrap; }
 #r34g .r34g-spacer { flex: 1; }
 #r34g.r34g-barshow .r34g-bar > .r34g-spacer { pointer-events: none; }
 #r34g .r34g-bar a { color: #8ab4f8; text-decoration: none; }
-#r34g .r34g-btn, #r34g-panel .r34g-btn { background: rgba(255,255,255,.08); color: #ddd; border: 1px solid rgba(255,255,255,.18); border-radius: 4px;
+#r34g .r34g-btn, #r34g-panel .r34g-btn { background: #262626; color: #eee; border: 1px solid #4a4a4a; border-radius: 4px;
   padding: 2px 8px; cursor: pointer; font: inherit; line-height: 1.5; }
-#r34g .r34g-btn:hover, #r34g-panel .r34g-btn:hover { background: rgba(255,255,255,.2); }
-#r34g .r34g-btn.on { background: rgba(68,170,255,.3); border-color: #4af; }
+#r34g .r34g-btn:hover, #r34g-panel .r34g-btn:hover { background: #3a3a3a; }
+#r34g .r34g-btn.on { background: #1d4a6e; border-color: #4af; }
 
 #r34g .r34g-tags { position: absolute; top: 40px; right: 8px; z-index: 4; width: 340px; max-width: calc(100% - 16px); max-height: calc(100% - 56px); overflow-y: auto;
   background: rgba(18,18,18,.96); border: 1px solid #333; border-radius: 6px; padding: 8px 10px; font-size: 12px; scrollbar-width: thin; }
@@ -653,7 +710,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     const img = h('img', { loading: 'lazy', alt: '', draggable: 'false' });
     if (item.thumb) img.src = item.thumb;
     const el = h('div', { class: 'r34g-t', title: item.tags.slice(0, 40).join(' ') }, img);
-    el.addEventListener('click', () => show(item.idx));
+    el.addEventListener('click', () => show(item.idx, { scrollThumbs: false }));
     item.thumbEl = el;
     setBadge(item);
     return el;
@@ -692,7 +749,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
   }
 
   /* --- bar / counter / cursor visibility --- */
-  let idleTimer = 0, barTimer = 0, countTimer = 0, osdTimer = 0;
+  let idleTimer = 0, barTimer = 0, countTimer = 0, osdTimer = 0, barFlashUntil = 0;
   const BAR_ZONE = 64; // px from the top of the screen that reveal the bar
 
   function onMouseMove(e) {
@@ -710,7 +767,14 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
   function scheduleHideBar() {
     if (!overlay || !tagsEl.hidden) return; // keep the bar while the tag list is open
     clearTimeout(barTimer);
-    barTimer = setTimeout(() => overlay.classList.remove('r34g-barshow'), S.barHideMs);
+    const wait = Math.max(S.barHideMs, barFlashUntil - performance.now());
+    barTimer = setTimeout(() => overlay.classList.remove('r34g-barshow'), wait);
+  }
+  // Show the whole bar for a while (on opening the gallery); mouse movement won't hide it sooner.
+  function flashBar() {
+    barFlashUntil = performance.now() + S.openBarMs;
+    showBar();
+    barTimer = setTimeout(() => overlay.classList.remove('r34g-barshow'), S.openBarMs);
   }
   function flashCounter() {
     overlay.classList.add('r34g-countshow');
@@ -777,11 +841,12 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     updateBar();
   }
 
-  function highlightThumb() {
+  function highlightThumb(scroll = true) {
     $$('.r34g-t.cur', thumbsEl).forEach((e) => e.classList.remove('cur'));
     const el = G.items[G.idx]?.thumbEl;
     if (!el) return;
     el.classList.add('cur');
+    if (!scroll) return;
     const top = el.offsetTop - thumbsEl.clientHeight / 2 + el.offsetHeight / 2;
     thumbsEl.scrollTop = Math.max(0, top);
   }
@@ -800,7 +865,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     view = null;
   }
 
-  function show(i) {
+  function show(i, { scrollThumbs = true } = {}) {
     if (!G.items.length) return;
     i = clamp(i, 0, G.items.length - 1);
     const item = G.items[i];
@@ -809,7 +874,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     const v = view = { item, el: null, natW: 0, natH: 0, zoom: 1, tx: 0, ty: 0, dw: 0, dh: 0, ready: false };
     updateBar();
     flashCounter();
-    highlightThumb();
+    highlightThumb(scrollThumbs);
     setSpinner(true);
 
     // Show the (already cached) thumbnail scaled up while the original loads.
@@ -854,19 +919,23 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
       el = h('video', { class: 'r34g-media', playsinline: true, preload: 'auto' });
       el.controls = true;
       el.loop = S.loopVideo;
-      el.muted = S.muted;
-      el.volume = clamp(+S.volume || 0, 0, 1);
+      const audio = getAudio();
+      const expected = { ...audio }; // what the script itself set; only differences from it are the user's
+      el.muted = audio.muted;
+      el.volume = audio.volume;
       el.addEventListener('loadedmetadata', () => ready(el.videoWidth || 640, el.videoHeight || 360), { once: true });
       el.addEventListener('volumechange', () => {
-        if (el.dataset.autoMuted) { delete el.dataset.autoMuted; return; }
-        S.muted = el.muted; S.volume = el.volume; saveSettings();
+        if (el.muted === expected.muted && Math.abs(el.volume - expected.volume) < 1e-3) return;
+        expected.muted = el.muted;
+        expected.volume = el.volume;
+        setAudio(expected);
       });
       el.src = url;
       if (S.autoplay) {
         el.play().catch(() => {
           // Browser refused autoplay with sound: retry muted without saving that as a preference.
           if (view !== v || el.muted) return;
-          el.dataset.autoMuted = '1';
+          expected.muted = true;
           el.muted = true;
           el.play().catch(() => {});
           toast('Autoplay with sound blocked: muted');
@@ -1206,9 +1275,10 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     mute: () => {
       const v = curVideo();
       if (v) { v.muted = !v.muted; osd(v.muted ? 'Muted' : 'Sound on'); return; }
-      S.muted = !S.muted;
-      saveSettings();
-      toast(S.muted ? 'Videos muted' : 'Videos unmuted');
+      const a = getAudio();
+      a.muted = !a.muted;
+      setAudio(a);
+      toast(a.muted ? 'Videos muted' : 'Videos unmuted');
     },
     fit: fitAction,
     zoomIn: () => zoomCenter(1.25),
@@ -1229,32 +1299,57 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
   function enterFullscreen() {
     if (!S.fullscreen || document.fullscreenElement || !document.documentElement.requestFullscreen) return;
     document.documentElement.requestFullscreen({ navigationUI: 'hide' })
-      .then(() => { G.fsByUs = true; })
+      .then(() => {
+        G.fsByUs = true;
+        // Chromium: let the page receive Esc in fullscreen (holding Esc still exits), so Esc can close menus first.
+        navigator.keyboard?.lock?.(['Escape']).catch(() => {});
+      })
       .catch(() => { /* needs a click or key press; ignore otherwise */ });
   }
   function exitFullscreen() {
     const ours = G.fsByUs;
     G.fsByUs = false;
+    navigator.keyboard?.unlock?.();
     if (ours && document.fullscreenElement) document.exitFullscreen().catch(() => {});
   }
-  // Esc while fullscreen is swallowed by the browser, so leaving fullscreen closes the gallery too.
+  // Without the keyboard lock, Esc in fullscreen is taken by the browser. Treat leaving fullscreen like Esc:
+  // close an open menu if there is one, otherwise close the gallery.
   document.addEventListener('fullscreenchange', () => {
     if (!document.fullscreenElement && G.fsByUs) {
       G.fsByUs = false;
-      if (G.open) closeGallery();
+      navigator.keyboard?.unlock?.();
+      if (!G.open) return;
+      if (panel && !panel.hidden) closePanel();
+      else closeGallery();
     }
   });
 
-  function openGallery(start) {
-    initItems();
-    if (!G.items.length) { toast('No posts found on this page'); return; }
+  async function openGallery(start) {
+    if (G.open) return;
+    if (!postView) {
+      await initItems();
+      if (!G.items.length) { toast('No posts found on this page'); return; }
+    }
     build();
     enterFullscreen();
     overlay.hidden = false;
     document.documentElement.classList.add('r34g-lock');
     G.open = true;
     overlay.focus({ preventScroll: true });
-    const hovered = hoverId && G.byId.get(hoverId);
+    flashBar();
+    if (!G.inited) {
+      setSpinner(true);
+      try {
+        await initItems();
+      } catch (e) {
+        toast('Could not load the search results: ' + e.message, 4000);
+        closeGallery();
+        return;
+      }
+      if (!G.open) return; // closed while loading
+      if (!G.items.length) { toast('No posts found for these tags'); closeGallery(); return; }
+    }
+    const hovered = !postView && hoverId && G.byId.get(hoverId);
     show(start ?? (hovered ? hovered.idx : G.idx));
   }
 
@@ -1262,6 +1357,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     if (!G.open) return;
     teardown();
     closePanel();
+    setSpinner(false);
     tagsEl.hidden = true;
     overlay.classList.remove('r34g-barshow', 'r34g-countshow');
     overlay.hidden = true;
@@ -1385,6 +1481,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
       chk('gifsAsVideos', 'Count GIFs as videos for next/previous video'),
       num('seekStep', 'Seek step (seconds)', 1, 120),
       h('h3', { text: 'Timing (milliseconds)' }),
+      num('openBarMs', 'Show toolbar when the gallery opens for', 0, 10000, 100),
       num('barHideMs', 'Hide toolbar after the mouse leaves the top edge', 0, 10000, 100),
       num('counterMs', 'Show post counter after moving between posts', 0, 10000, 100),
       num('toastMs', 'Show notices ("Saved", "Copied") for', 300, 15000, 100),
@@ -1428,7 +1525,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
       if (typing || e.ctrlKey || e.altKey || e.metaKey || e.repeat) return;
       if (actionFor(e) !== 'toggle') return;
       if (e.key === 'Enter' && document.activeElement && /^(A|BUTTON)$/.test(document.activeElement.tagName)) return;
-      if (!pageHasThumbs) return;
+      if (!canOpen) return;
       e.preventDefault();
       e.stopPropagation();
       openGallery();
@@ -1466,7 +1563,19 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
   /* ------------------------------------------------------------------ *
    * Boot
    * ------------------------------------------------------------------ */
-  const pageHasThumbs = parseThumbs(document, location.href).length > 0;
+  // A post page reached from a search keeps the search in its URL (…&s=view&id=123&tags=foo+bar).
+  const postView = (() => {
+    const p = new URLSearchParams(location.search);
+    const tags = (p.get('tags') || '').trim();
+    if (p.get('page') !== 'post' || p.get('s') !== 'view' || !tags) return null;
+    const u = new URL('/index.php', location.origin);
+    u.searchParams.set('page', 'post');
+    u.searchParams.set('s', 'list');
+    u.searchParams.set('tags', tags);
+    return { id: p.get('id'), listUrl: u.href };
+  })();
+  const pageHasThumbs = !postView && parseThumbs(document, location.href).length > 0;
+  const canOpen = pageHasThumbs || !!postView;
 
   window.addEventListener('keydown', onKey, true);
 
@@ -1477,7 +1586,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     try { hoverId = link ? new URL(link.href).searchParams.get('id') : null; } catch { hoverId = null; }
   }, { passive: true });
 
-  if (pageHasThumbs) {
+  if (canOpen) {
     injectStyle();
     const fab = h('button', { id: 'r34g-fab', type: 'button', text: '▦ Gallery', title: `Gallery (${S.keys.toggle.filter(Boolean).map(keyName).join(' / ')})` });
     fab.addEventListener('click', () => openGallery());
