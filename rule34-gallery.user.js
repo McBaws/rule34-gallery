@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rule34 Gallery
 // @namespace    rule34-gallery
-// @version      0.4.1
+// @version      0.5.1
 // @description  A userscript that adds a gallery mode to rule34.xxx search results, inspired by the gallery in 4chan X.
 // @author       McBaws
 // @license      MIT; https://github.com/McBaws/rule34-gallery/blob/main/LICENSE
@@ -289,6 +289,7 @@
       out.push({
         id,
         postUrl: url.href,
+        srcPage: base, // the results page this post was listed on (used to resume after a captcha)
         thumb: thumbRaw ? new URL(thumbRaw, base).href : '',
         tags,
         tokens,
@@ -393,15 +394,38 @@
     return new Promise((res, rej) => {
       GM.xhr({
         method: 'GET', url,
-        onload: (r) => (r.status >= 200 && r.status < 300 ? res(r.responseText) : rej(new Error('HTTP ' + r.status))),
+        onload: (r) => {
+          if (isChallenge(r.responseHeaders, r.responseText)) rej(new CaptchaError());
+          else if (r.status >= 200 && r.status < 300) res(r.responseText);
+          else rej(new Error('HTTP ' + r.status));
+        },
         onerror: () => rej(new Error('Network error')),
         ontimeout: () => rej(new Error('Timeout')),
       });
     });
   }
 
+  /* --- captcha / bot challenge --- */
+  // Going through posts quickly can make the site answer with a captcha page instead of the post.
+  class CaptchaError extends Error {
+    constructor() { super('The site is asking for a captcha'); }
+  }
+  // Signs of a challenge page (Cloudflare and common captcha widgets) rather than a real site page.
+  // Not "challenge-platform": Cloudflare injects a script from /cdn-cgi/challenge-platform/ into normal pages too.
+  // rule34's own captcha page says "Please enter the CAPTCHA to continue to …".
+  const CHALLENGE_RE = /enter the captcha|cf-turnstile|cf_chl_opt|<title>\s*just a moment|attention required|verify (that )?you are (a )?human|are you a robot|<title>[^<]*captcha/i;
+  // Content only a real site page has (post media, tag list, thumbnails, page links). Such a page is never
+  // a challenge, even if it mentions one (e.g. a comment form with a captcha).
+  const SITE_PAGE_RE = /id="image"|<video|tag-type-|class="thumb|id="paginator"|id="tag-sidebar"/i;
+  function isChallenge(headers, text) {
+    const h = typeof headers === 'string' ? headers : headers?.get?.('cf-mitigated') ? 'cf-mitigated: ' + headers.get('cf-mitigated') : '';
+    if (/cf-mitigated:\s*challenge/i.test(h)) return true;
+    return CHALLENGE_RE.test(text || '') && !SITE_PAGE_RE.test(text || '');
+  }
+
   async function getText(url, tries = 3) {
     for (let i = 0; ; i++) {
+      if (G.captcha) throw new CaptchaError();
       let r;
       try {
         r = await fetch(url, { credentials: 'include' });
@@ -410,7 +434,9 @@
         if (GM.xhr) return gmText(url);
         throw e;
       }
-      if (r.ok) return r.text();
+      const text = await r.text().catch(() => '');
+      if (isChallenge(r.headers, text)) throw new CaptchaError();
+      if (r.ok) return text;
       if ((r.status === 429 || r.status >= 500) && i < tries - 1) { await sleep(1200 * (i + 1) ** 2); continue; }
       throw new Error('HTTP ' + r.status);
     }
@@ -419,6 +445,7 @@
   // Resolve queue: fetch post pages to find the original file URL and categorised tags.
   const queue = [];
   let active = 0;
+  let failStreak = 0; // consecutive post pages that failed to load or parse
   const MAX_CONCURRENT = 3;
 
   function resolve(item, priority = false) {
@@ -437,18 +464,43 @@
   }
 
   function pump() {
-    while (active < MAX_CONCURRENT && queue.length) {
+    while (!G.captcha && active < MAX_CONCURRENT && queue.length) {
       const job = queue.shift();
       active++;
       getText(job.item.postUrl)
         .then((html) => {
-          job.item.info = parseView(html, job.item.postUrl);
+          try {
+            job.item.info = parseView(html, job.item.postUrl);
+          } catch (e) {
+            // No media and the word "captcha" is a strong hint (but a deleted post's comment form could
+            // say it too), so it counts double towards the failure streak.
+            if (/captcha/i.test(html)) failStreak++;
+            throw e;
+          }
+          failStreak = 0;
           setBadge(job.item);
           if (G.open && G.items[G.idx] === job.item) updateBar();
           job.res(job.item.info);
         })
-        .catch((err) => { job.item.p = null; job.rej(err); })
+        .catch((err) => {
+          job.item.p = null;
+          // Several failures in a row usually means the site has started blocking us, whatever the page says.
+          if (err instanceof CaptchaError || ++failStreak >= 3) onCaptcha();
+          job.rej(err);
+        })
         .finally(() => { active--; pump(); });
+    }
+  }
+
+  // Drop queued (not yet started) lookups for posts you've already moved past, so flicking through
+  // many posts doesn't fire a request for each one.
+  function pruneQueue(i) {
+    for (let k = queue.length - 1; k >= 0; k--) {
+      const it = queue[k].item;
+      if (it.idx >= i - 1 && it.idx <= i + S.prefetch) continue;
+      it.p = null;
+      queue[k].rej(new Error('Cancelled'));
+      queue.splice(k, 1);
     }
   }
 
@@ -485,6 +537,12 @@
     loading: null,
     blacklist: [],
     fsByUs: false,
+    fsPending: false, // re-enter fullscreen on the next key press/click (after resuming from a captcha)
+    captcha: false,
+    resumeId: null,
+    resumedAt: 0, // when the gallery reopened after a captcha reload
+    noReload: false,
+    captchaWarned: false,
   };
   let view = null; // { item, el, natW, natH, zoom, tx, ty, dw, dh, ready }
 
@@ -544,7 +602,8 @@
         }
         if (!G.nextPageUrl) G.exhausted = true;
       } catch (e) {
-        toast('Failed to load next page: ' + e.message, 4000);
+        if (e instanceof CaptchaError) onCaptcha();
+        else toast('Failed to load next page: ' + e.message, 4000);
       } finally {
         G.loading = null;
         if (G.open) updateBar();
@@ -754,6 +813,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     }
 
     overlay.addEventListener('wheel', onWheel, { passive: false });
+    overlay.addEventListener('pointerdown', () => { if (G.fsPending) { G.fsPending = false; enterFullscreen(); } });
     overlay.addEventListener('mousemove', onMouseMove);
     overlay.addEventListener('mouseleave', () => scheduleHideBar());
     overlay.addEventListener('mousedown', (e) => { if (e.button === 2) { rmb.down = true; rmb.used = false; } });
@@ -798,7 +858,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
       set(t, ms2 = S.toastMs, link2) {
         el.textContent = t;
         el.style.opacity = '';
-        if (link2) el.append(' ', h('a', { href: link2.href, target: '_blank', rel: 'noopener', text: link2.text }));
+        if (link2) el.append(' ', h('a', link2.sameTab ? { href: link2.href, text: link2.text } : { href: link2.href, target: '_blank', rel: 'noopener', text: link2.text }));
         clearTimeout(timer);
         if (ms2 > 0) timer = setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 250); }, ms2);
         return api;
@@ -1011,12 +1071,23 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
       if (ph.complete && ph.naturalWidth) onPh();
     }
 
-    resolve(item, true)
-      .then((info) => { if (view === v) { mountFull(v, info); updateBar(); } })
-      .catch((err) => { if (view === v) showError(item, err); });
-    prefetchAround(i);
+    pruneQueue(i);
+    // When flicking through quickly, wait until you've paused on a post before fetching it, so skipped
+    // posts don't each cost a request (too many requests is what triggers the site's captcha).
+    const now = performance.now();
+    const flicking = now - lastShowAt < 250;
+    lastShowAt = now;
+    const load = () => {
+      if (view !== v) return;
+      resolve(item, true)
+        .then((info) => { if (view === v) { mountFull(v, info); updateBar(); } })
+        .catch((err) => { if (view === v && !(err instanceof CaptchaError)) showError(item, err); });
+      prefetchAround(i);
+    };
+    if (flicking && !item.info) setTimeout(load, 200); else load();
     if (i >= G.items.length - 8) loadMore();
   }
+  let lastShowAt = 0;
 
   function mountFull(v, info) {
     const url = displayUrlOf(info);
@@ -1228,7 +1299,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     }
     if (!S.wheelNav) return;
     wheelAcc += d;
-    if (Math.abs(wheelAcc) >= 60) wheelNavigate(Math.sign(wheelAcc));
+    if (Math.abs(wheelAcc) >= 80) wheelNavigate(Math.sign(wheelAcc));
   }
 
   /* --- pointer: drag to pan, two-finger pinch to zoom, click backdrop to close --- */
@@ -1477,8 +1548,49 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     }
   });
 
+  // The site wants a captcha. It only shows it on post pages (results pages keep loading normally), so:
+  //   1. stop requesting, remember the post and the results page it came from, and open that post's page;
+  //   2. the user solves the captcha there; once the post page loads normally, go back to the results page;
+  //   3. the results page reopens the gallery on the same post.
+  // Steps 2 and 3 are in the boot code below. The record is kept in the userscript manager's storage, which
+  // survives the captcha's redirects even if they change tab or switch between rule34.xxx and www.rule34.xxx.
+  const RESUME_KEY = 'resume';
+  function onCaptcha() {
+    if (G.captcha) return;
+    if (!G.open) { failStreak = 0; return; } // never reload the page out from under someone not using the gallery
+    const item = G.items[G.idx];
+    const page = item?.srcPage || postView?.listUrl || location.href;
+    const post = item?.postUrl || page;
+    // Detected again right after coming back from a captcha: don't risk a loop (detection is a guess).
+    // Say so once, keep browsing, and don't redirect again on this page.
+    if (G.noReload || (G.resumedAt && Date.now() - G.resumedAt < 30000)) {
+      G.noReload = true;
+      failStreak = 0;
+      if (!G.captchaWarned) {
+        G.captchaWarned = true;
+        toast('rule34 may want a captcha again. Open the post to check.', 8000, { href: post, text: 'Open post' });
+      }
+      return;
+    }
+    G.captcha = true;
+    for (const job of queue.splice(0)) { job.item.p = null; job.rej(new CaptchaError()); }
+    store.set(RESUME_KEY, { id: item?.id || null, page, post, t: Date.now() });
+    toast('rule34 wants a captcha. Opening it so you can solve it…', 0);
+    setTimeout(() => location.assign(post), 1200);
+  }
+
+  // Same results page? (same search and page offset; ignores parameter order and encoding)
+  function sameResultsPage(a, b) {
+    try {
+      const pa = new URL(a, location.href).searchParams, pb = new URL(b, location.href).searchParams;
+      const norm = (p) => [p.get('page'), p.get('s'), (p.get('tags') || '').trim().replace(/\s+/g, ' '), p.get('pid') || '0'].join('|');
+      return norm(pa) === norm(pb);
+    } catch { return false; }
+  }
+
   async function openGallery(start) {
     if (G.open) return;
+    if (store.get(RESUME_KEY, null)) store.set(RESUME_KEY, null); // a captcha return no longer applies
     if (!postView) {
       await initItems();
       if (!G.items.length) { toast('No posts found on this page'); return; }
@@ -1496,12 +1608,18 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
       try {
         await initItems();
       } catch (e) {
+        if (e instanceof CaptchaError) { onCaptcha(); return; }
         toast('Could not load the search results: ' + e.message, 4000);
         closeGallery();
         return;
       }
       if (!G.open) return; // closed while loading
       if (!G.items.length) { toast('No posts found for these tags'); closeGallery(); return; }
+    }
+    if (G.resumeId != null) {
+      const r = G.byId.get(G.resumeId);
+      G.resumeId = null;
+      if (r && start == null) start = r.idx;
     }
     const hovered = !postView && hoverId && G.byId.get(hoverId);
     show(start ?? (hovered ? hovered.idx : G.idx));
@@ -1690,6 +1808,9 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
       return;
     }
 
+    // Reopened after a captcha reload: fullscreen needs a key press or click, so use the first one.
+    if (G.fsPending && e.key !== 'Escape') { G.fsPending = false; enterFullscreen(); }
+
     if (panel && !panel.hidden) {
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePanel(); }
       return;
@@ -1755,4 +1876,38 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     GM.menu('Gallery settings', () => openPanel('settings'));
     GM.menu('Gallery keys', () => openPanel('help'));
   }
+
+  // Back from a captcha (see onCaptcha). The record is only acted on for 10 minutes.
+  (() => {
+    const r = store.get(RESUME_KEY, null);
+    const version = typeof GM_info !== 'undefined' ? GM_info.script?.version : '?'; // eslint-disable-line no-undef
+    console.log(`[Rule34 Gallery] v${version} running on ${location.href}. Captcha return record:`, r);
+    if (!r || !r.page) return;
+    const log = (why) => console.log('[Rule34 Gallery] captcha return:', why, { record: r, here: location.href });
+    if (!(Date.now() - r.t < 10 * 60 * 1000)) { store.set(RESUME_KEY, null); log('record expired'); return; }
+    const here = new URLSearchParams(location.search);
+    const html = document.documentElement.outerHTML;
+    const looksNormal = !!$('#image, video, li[class*="tag-type-"], .thumb, #paginator') && !isChallenge(null, html);
+    // Step 2: on the post's page and it loaded normally (not the captcha page) → back to the results page.
+    const onPost = here.get('page') === 'post' && here.get('s') === 'view' && String(here.get('id')) === String(r.id);
+    if (onPost && looksNormal) { log('post loaded, going back to the results page'); location.replace(r.page); return; }
+    // Step 3: on the results page → reopen the gallery there.
+    if (canOpen && sameResultsPage(r.page, location.href)) {
+      store.set(RESUME_KEY, null);
+      log('reopening the gallery');
+      G.resumeId = r.id;
+      G.resumedAt = Date.now();
+      G.fsPending = S.fullscreen;
+      openGallery();
+      return;
+    }
+    // Anywhere else: still on the captcha page, so wait. On a normal page we didn't expect, offer the way back.
+    if (!looksNormal) {
+      log(onPost ? 'post page still looks like a captcha' : 'waiting (not a normal site page)');
+      toast('Solve the captcha and the gallery will reopen afterwards.', 0);
+      return;
+    }
+    log(onPost ? 'unexpected' : 'on a different page than the post (id ' + here.get('id') + ')');
+    toast('Captcha solved?', 15000, { href: r.page, text: 'Back to gallery', sameTab: true });
+  })();
 })();

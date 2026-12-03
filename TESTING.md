@@ -77,6 +77,17 @@ Manual checks to run after changing the script.
 - [x] Check the filename pattern, including `{tags}` with a tag containing `/`.
 - [x] Copy link copies the original file's URL.
 
+## Captcha
+
+- [x] Holding → to flick through posts quickly shows thumbnails without loading each original, and the post you stop on loads.
+- [x] When the site starts asking for a captcha mid-gallery, a notice says so and the tab opens the current post's page, which shows the captcha.
+- [x] After solving it, the post page loads, then the tab goes straight to the results page the post came from (including a later page you'd scrolled into), and the gallery reopens on that post. The first key press or click goes back to fullscreen.
+- [x] A post page opened from a search behaves the same.
+- [ ] Navigating to a different page instead of solving the captcha doesn't open the gallery there, but shows a "Back to gallery" link that does.
+- [ ] If the return doesn't happen, the browser console (F12) has a line starting `[Rule34 Gallery] captcha return:` saying why.
+- [x] If posts are still blocked right after coming back, one notice appears with an "Open post" link and the tab doesn't redirect again.
+- [ ] One deleted post in the results doesn't trigger a reload.
+
 ## Settings
 
 - [x] Rebind a key, including a Shift combination. Esc cancels and Backspace clears.

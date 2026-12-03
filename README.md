@@ -67,6 +67,7 @@ The tag list and copy link have no default keys. You can bind them in Settings.
 ## Notes
 
 - To find each original file, the script loads that post's page in the background, a few at a time, and only for posts near the one you're viewing.
+- If the site asks for a captcha while you're browsing, the gallery opens the post's page so you can solve it, then goes back to where you were in the gallery view.
 - If downloads fail in Tampermonkey, add the file extension to the whitelist under Settings → Downloads, or set the download mode to "Browser API".
 
 ## License
