@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name         Rule34 Gallery
 // @namespace    rule34-gallery
-// @version      0.4.0
-// @description  4chan-X style gallery mode for rule34.xxx search results: fit-to-screen viewer, thumbnail strip, zoom/pan, video seeking, one-key original download, ambidextrous hotkeys.
-// @license      MIT
+// @version      0.4.1
+// @description  A userscript that adds a gallery mode to rule34.xxx search results, inspired by the gallery in 4chan X.
+// @author       McBaws
+// @license      MIT; https://github.com/McBaws/rule34-gallery/blob/main/LICENSE
 // @homepageURL  https://github.com/McBaws/rule34-gallery
 // @supportURL   https://github.com/McBaws/rule34-gallery/issues
 // @updateURL    https://raw.githubusercontent.com/McBaws/rule34-gallery/main/rule34-gallery.user.js
@@ -20,7 +21,15 @@
 // @connect      rule34.xxx
 // @run-at       document-idle
 // @noframes
+// @icon         https://rule34.xxx/favicon.ico
 // ==/UserScript==
+
+/*
+ * Rule34 Gallery
+ * Copyright (c) 2026 McBaws
+ * Licensed under the MIT license.
+ * https://github.com/McBaws/rule34-gallery/blob/main/LICENSE
+ */
 
 (() => {
   'use strict';
@@ -739,6 +748,10 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     thumbsEl.addEventListener('scroll', () => {
       if (thumbsEl.scrollTop + thumbsEl.clientHeight > thumbsEl.scrollHeight - 400) loadMore();
     }, { passive: true });
+    thumbsEl.addEventListener('load', onThumbLoad, true); // 'load' doesn't bubble: listen in the capture phase
+    for (const ev of ['wheel', 'pointerdown', 'touchstart']) {
+      thumbsEl.addEventListener(ev, () => { thumbPinned = false; }, { passive: true });
+    }
 
     overlay.addEventListener('wheel', onWheel, { passive: false });
     overlay.addEventListener('mousemove', onMouseMove);
@@ -794,7 +807,14 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     };
     toastsEl.append(el);
     while (toastsEl.children.length > 4) toastsEl.firstChild.remove();
+    placeToasts();
     return api.set(text, ms, link);
+  }
+  // Keep notices beside the thumbnail strip instead of on top of it.
+  function placeToasts() {
+    if (!toastsEl) return;
+    const strip = G.open && S.showThumbs && thumbsEl ? thumbsEl.offsetWidth : 0;
+    toastsEl.style.right = 16 + strip + 'px';
   }
 
   /* --- bar / counter / cursor visibility --- */
@@ -926,14 +946,26 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     layout(false);
   }
 
+  // Thumbnails load lazily and grow from their placeholder height, which pushes the current one out of
+  // view. While "pinned", re-centre on every thumbnail load; scrolling the strip yourself unpins it.
+  let thumbPinned = false, thumbRecentre = 0;
+  function centreThumb() {
+    const el = G.items[G.idx]?.thumbEl;
+    if (!el || !thumbsEl) return;
+    thumbsEl.scrollTop = Math.max(0, el.offsetTop - thumbsEl.clientHeight / 2 + el.offsetHeight / 2);
+  }
   function highlightThumb(scroll = true) {
     $$('.r34g-t.cur', thumbsEl).forEach((e) => e.classList.remove('cur'));
     const el = G.items[G.idx]?.thumbEl;
     if (!el) return;
     el.classList.add('cur');
     if (!scroll) return;
-    const top = el.offsetTop - thumbsEl.clientHeight / 2 + el.offsetHeight / 2;
-    thumbsEl.scrollTop = Math.max(0, top);
+    thumbPinned = true;
+    centreThumb();
+  }
+  function onThumbLoad() {
+    if (!thumbPinned || thumbRecentre) return;
+    thumbRecentre = requestAnimationFrame(() => { thumbRecentre = 0; if (thumbPinned) centreThumb(); });
   }
 
   /* ------------------------------------------------------------------ *
@@ -1134,13 +1166,30 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
 
   /* --- wheel: ctrl/right-button/pinch = zoom, otherwise scroll overflow or navigate --- */
   const rmb = { down: false, used: false };
-  let wheelAcc = 0, edgeAcc = 0, wheelTimer = 0, wheelLocked = false;
+  // After a wheel/swipe changes post, the rest of that gesture is ignored. A trackpad keeps sending
+  // ever-smaller "momentum" events for up to a second after the fingers lift, so the lock ends when
+  // the stream stops OR a new gesture starts: deltas that grow again or reverse direction.
+  let wheelAcc = 0, edgeAcc = 0, wheelTimer = 0, wheelLocked = false, lockedAt = 0, lastAbs = 0, lastDir = 0;
   function bumpWheel() {
     clearTimeout(wheelTimer);
-    wheelTimer = setTimeout(() => { wheelAcc = 0; edgeAcc = 0; wheelLocked = false; }, 180);
+    wheelTimer = setTimeout(() => { wheelAcc = 0; edgeAcc = 0; wheelLocked = false; lastAbs = 0; }, 150);
+  }
+  // True if this event is the tail of a gesture that already changed post.
+  function wheelTail(d) {
+    const abs = Math.abs(d), dir = Math.sign(d);
+    let tail = false;
+    if (wheelLocked) {
+      const reversed = dir && lastDir && dir !== lastDir && abs > 2;
+      const growing = abs > lastAbs * 1.4 + 1 && performance.now() - lockedAt > 100;
+      if (reversed || growing) { wheelLocked = false; wheelAcc = 0; edgeAcc = 0; } else tail = true;
+    }
+    lastAbs = abs;
+    if (dir) lastDir = dir;
+    return tail;
   }
   function wheelNavigate(dir) {
-    wheelLocked = true; // ignore the rest of this scroll gesture (trackpad momentum)
+    wheelLocked = true;
+    lockedAt = performance.now();
     wheelAcc = 0; edgeAcc = 0;
     if (dir > 0) ACT.next(); else ACT.prev();
   }
@@ -1162,12 +1211,12 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     const v = view;
     if (!v || !v.dw) return;
     bumpWheel();
-    if (wheelLocked) return;
     if (e.shiftKey && !dx) { dx = dy; dy = 0; }
     const { W, H } = metrics();
     const ox = v.dw > W + 1, oy = v.dh > H + 1;
     if (ox && !oy && !dx) { dx = dy; dy = 0; } // wide image: vertical wheel scrolls sideways
     const d = Math.abs(dy) >= Math.abs(dx) ? dy : dx;
+    if (wheelTail(d)) return;
     if (ox || oy) {
       const tx0 = v.tx, ty0 = v.ty;
       pan(-dx, -dy);
@@ -1179,7 +1228,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     }
     if (!S.wheelNav) return;
     wheelAcc += d;
-    if (Math.abs(wheelAcc) >= 50) wheelNavigate(Math.sign(wheelAcc));
+    if (Math.abs(wheelAcc) >= 60) wheelNavigate(Math.sign(wheelAcc));
   }
 
   /* --- pointer: drag to pan, two-finger pinch to zoom, click backdrop to close --- */
@@ -1358,6 +1407,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     saveSettings();
     overlay.classList.toggle('r34g-nothumbs', !S.showThumbs);
     if (S.showThumbs) highlightThumb();
+    placeToasts();
   }
 
   const ACT = {
@@ -1440,6 +1490,7 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     G.open = true;
     overlay.focus({ preventScroll: true });
     flashBar();
+    placeToasts();
     if (!G.inited) {
       setSpinner(true);
       try {
@@ -1467,8 +1518,11 @@ html.r34g-lock, html.r34g-lock body { overflow: hidden !important; }
     document.documentElement.classList.remove('r34g-lock');
     G.open = false;
     exitFullscreen();
+    placeToasts();
     const it = G.items[G.idx];
     if (it && it.pageEl) it.pageEl.scrollIntoView({ block: 'center' });
+    // Ended on a post from a page loaded later: go to the bottom, where the page links are.
+    else if (it && pageHasThumbs) window.scrollTo(0, document.documentElement.scrollHeight);
   }
 
   /* ------------------------------------------------------------------ *
